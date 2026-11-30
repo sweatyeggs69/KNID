@@ -236,7 +236,13 @@ std::string thumb_body(u32 pc, u16 op, bool& native) {
         case 6: {
             if (!(op & 0x1000)) {  // ldmia/stmia
                 u32 rb = (op >> 8) & 7, list = op & 0xFF;
-                if (list == 0) break;  // ARM7 quirk: interpreter
+                if (list == 0) {  // ARM7 quirk: transfers r15, base moves by 0x40
+                    o << "{ u32 addr = " << R(rb) << "; ";
+                    if (op & 0x800) o << "g.set_pc(g.read32(addr & ~3u)); ";
+                    else o << "g.write32(addr & ~3u, " << R(15) << " + 2); ";
+                    o << R(rb) << " = addr + 0x40; }";
+                    return o.str();
+                }
                 u32 cnt = u32(__builtin_popcount(list));
                 o << "{ u32 addr = " << R(rb) << "; u32 end = addr + " << cnt * 4 << "u; g.cycles_ += " << cnt << "; ";
                 if (op & 0x800) {
@@ -256,7 +262,11 @@ std::string thumb_body(u32 pc, u16 op, bool& native) {
                 return o.str();
             }
             u32 cond = (op >> 8) & 15;
-            if (cond == 15) break;  // swi: interpreter (HLE or the user's BIOS)
+            if (cond == 15) {  // swi: the user's BIOS, or the built-in BIOS calls (native C++)
+                o << "g.recomp_sync(); if (g.real_bios_) g.raise_swi(); else if (!g.hle_swi(" << (op & 0xFF)
+                  << ")) g.branched_ = true;";
+                return o.str();
+            }
             if (cond == 14) return "";
             o << "if (g.cond_passed(" << cond << ")) g.set_pc(" << hex(pc + 4 + u32(s32(s8(op & 0xFF)) * 2)) << ");";
             return o.str();
@@ -333,10 +343,6 @@ std::string arm_body(u32 pc, u32 op, bool& native) {
     auto R = [](u32 i) { return "R(" + std::to_string(i) + ")"; };
     const std::string kC = "cpu_ops::kFlagC";
     std::ostringstream o;
-    auto generic = [&] {
-        native = false;
-        return "g.recomp_sync(); g.exec_arm(" + hex(op) + ");";
-    };
     auto inner = [&]() -> std::string {
         if ((op & 0x0FFFFFF0) == 0x012FFF10) {  // BX
             o << "{ u32 v = " << R(op & 15) << "; if (v & 1) g.cpsr_ |= cpu_ops::kFlagT; else g.cpsr_ &= ~cpu_ops::kFlagT; g.set_pc(v); }";
@@ -348,7 +354,11 @@ std::string arm_body(u32 pc, u32 op, bool& native) {
             o << "g.set_pc(" << hex(pc + 8 + u32(off)) << ");";
             return o.str();
         }
-        if ((op & 0x0F000000) == 0x0F000000) return generic();  // SWI
+        if ((op & 0x0F000000) == 0x0F000000) {  // SWI
+            o << "g.recomp_sync(); if (g.real_bios_) g.raise_swi(); else if (!g.hle_swi(" << ((op >> 16) & 0xFF)
+              << ")) g.branched_ = true;";
+            return o.str();
+        }
         if ((op & 0x0FC000F0) == 0x00000090) {  // MUL, MLA
             u32 rd = (op >> 16) & 15, rn = (op >> 12) & 15, rs = (op >> 8) & 15, rm = op & 15;
             o << "{ u32 res = " << R(rm) << " * " << R(rs) << "; ";
@@ -358,13 +368,30 @@ std::string arm_body(u32 pc, u32 op, bool& native) {
             o << "g.cycles_ += 2; }";
             return o.str();
         }
-        if ((op & 0x0F8000F0) == 0x00800090) return generic();  // long multiplies
-        if ((op & 0x0FB00FF0) == 0x01000090) return generic();  // SWP
+        if ((op & 0x0F8000F0) == 0x00800090) {  // UMULL, UMLAL, SMULL, SMLAL
+            u32 hi = (op >> 16) & 15, lo = (op >> 12) & 15, rs = (op >> 8) & 15, rm = op & 15;
+            o << "{ u64 res = " << ((op & (1u << 22)) ? "u64(s64(s32(" + R(rm) + ")) * s64(s32(" + R(rs) + ")))"
+                                                      : "u64(" + R(rm) + ") * " + R(rs)) << "; ";
+            if (op & (1u << 21)) o << "res += (u64(" << R(hi) << ") << 32) | " << R(lo) << "; ";
+            o << R(lo) << " = u32(res); " << R(hi) << " = u32(res >> 32); ";
+            if (op & (1u << 20))
+                o << "g.cpsr_ = (g.cpsr_ & ~(cpu_ops::kFlagN | cpu_ops::kFlagZ)) | ((res >> 63) ? cpu_ops::kFlagN : 0) | "
+                     "(res == 0 ? cpu_ops::kFlagZ : 0); ";
+            o << "g.cycles_ += 3; }";
+            return o.str();
+        }
+        if ((op & 0x0FB00FF0) == 0x01000090) {  // SWP, SWPB
+            u32 rn = (op >> 16) & 15, rd = (op >> 12) & 15, rm = op & 15;
+            o << "{ u32 addr = " << R(rn) << ", src = " << R(rm) << "; ";
+            if (op & (1u << 22)) o << "u32 v = g.read8(addr); g.write8(addr, u8(src)); ";
+            else o << "u32 v = g.load32_rot(addr); g.write32(addr & ~3u, src); ";
+            o << R(rd) << " = v; g.cycles_ += 2; }";
+            return o.str();
+        }
         if ((op & 0x0E000090) == 0x00000090 && (op & 0x60)) {  // halfword / signed transfers
             bool pre = op & (1u << 24), up = op & (1u << 23), imm = op & (1u << 22);
             bool wb = op & (1u << 21), load = op & (1u << 20);
             u32 rn = (op >> 16) & 15, rd = (op >> 12) & 15, sh = (op >> 5) & 3;
-            if (rd == 15 || rn == 15) return generic();
             std::string off = imm ? std::to_string(((op >> 4) & 0xF0) | (op & 0xF)) + "u" : R(op & 15);
             o << "{ u32 base = " << R(rn) << "; u32 moved = base " << (up ? "+ " : "- ") << off << "; u32 addr = "
               << (pre ? "moved" : "base") << "; (void)moved; ";
@@ -373,33 +400,60 @@ std::string arm_body(u32 pc, u32 op, bool& native) {
                   << (sh == 1 ? "g.load16_rot(addr)" : sh == 2 ? "u32(s32(s8(g.read8(addr))))" : "g.load16_signed(addr)")
                   << "; ";
                 if (!pre || wb) o << R(rn) << " = moved; ";
-                o << R(rd) << " = v; g.cycles_ += 1; }";
+                o << (rd == 15 ? std::string("g.set_pc(v);") : R(rd) + " = v;") << " g.cycles_ += 1; }";
             } else {
-                if (sh == 1) o << "g.write16(addr & ~1u, u16(" << R(rd) << ")); ";
+                if (sh == 1) o << "g.write16(addr & ~1u, u16(" << R(rd) << (rd == 15 ? " + 4" : "") << ")); ";
                 if (!pre || wb) o << R(rn) << " = moved; ";
                 o << "}";
             }
             return o.str();
         }
-        if ((op & 0x0FBF0FFF) == 0x010F0000) return generic();  // MRS
-        if ((op & 0x0DB0F000) == 0x0120F000) return generic();  // MSR
+        if ((op & 0x0FBF0FFF) == 0x010F0000) {  // MRS
+            o << R((op >> 12) & 15) << " = " << ((op & (1u << 22)) ? "g.get_spsr()" : "g.cpsr_") << ";";
+            return o.str();
+        }
+        if ((op & 0x0DB0F000) == 0x0120F000) {  // MSR
+            u32 mask = 0;
+            if (op & (1u << 16)) mask |= 0x000000FF;
+            if (op & (1u << 17)) mask |= 0x0000FF00;
+            if (op & (1u << 18)) mask |= 0x00FF0000;
+            if (op & (1u << 19)) mask |= 0xFF000000;
+            std::string v;
+            if (op & (1u << 25)) {
+                u32 rot = ((op >> 8) & 15) * 2, imm = op & 0xFF;
+                v = hex(rot ? (imm >> rot) | (imm << (32 - rot)) : imm);
+            } else {
+                v = R(op & 15);
+            }
+            if (op & (1u << 22)) {
+                o << "g.set_spsr((g.get_spsr() & ~" << hex(mask) << "u) | (" << v << " & " << hex(mask) << "u));";
+            } else {
+                o << "{ u32 mask = " << hex(mask) << "u; if ((g.cpsr_ & 0x1F) == 0x10) mask &= 0xFF000000u; "
+                  << "mask &= ~cpu_ops::kFlagT; g.set_cpsr((g.cpsr_ & ~mask) | (" << v << " & mask)); }";
+            }
+            return o.str();
+        }
         if ((op & 0x0C000000) == 0) {  // data processing
             u32 opc = (op >> 21) & 15;
             bool s = op & (1u << 20);
             u32 rn = (op >> 16) & 15, rd = (op >> 12) & 15;
             bool regshift = !(op & (1u << 25)) && (op & 0x10);
-            if (regshift || rd == 15) return generic();
             o << "{ [[maybe_unused]] u32 carry = (g.cpsr_ >> 29) & 1; [[maybe_unused]] u32 sc = carry; u32 op2; ";
             if (op & (1u << 25)) {
                 u32 rot = ((op >> 8) & 15) * 2;
                 u32 v = rot ? ((op & 0xFF) >> rot) | ((op & 0xFF) << (32 - rot)) : (op & 0xFF);
                 o << "op2 = " << hex(v) << "; ";
                 if (rot) o << "sc = " << (v >> 31) << "; ";
+            } else if (regshift) {
+                o << "op2 = cpu_ops::shift_reg(" << R(op & 15) << ((op & 15) == 15 ? " + 4" : "") << ", " << ((op >> 5) & 3)
+                  << ", " << R((op >> 8) & 15) << " & 0xFF, sc); g.cycles_ += 1; ";
             } else {
                 o << "op2 = cpu_ops::shift_imm(" << R(op & 15) << ", " << ((op >> 5) & 3) << ", " << ((op >> 7) & 31) << ", sc); ";
             }
-            o << "[[maybe_unused]] u32 a = " << R(rn) << "; ";
-            const char* f = s ? "true" : "false";
+            o << "[[maybe_unused]] u32 a = " << R(rn) << ((regshift && rn == 15) ? " + 4" : "") << "; ";
+            // As Gba::arm_data_processing: no flags from arithmetic ops writing r15.
+            const bool flags = s && rd != 15;
+            const char* f = flags ? "true" : "false";
             std::string res;
             bool write = true, logical = false;
             switch (opc) {
@@ -413,17 +467,19 @@ std::string arm_body(u32 pc, u32 op, bool& native) {
                 case 0x7: res = std::string("g.alu_sub(op2, a, carry, ") + f + ")"; break;
                 case 0x8: res = "a & op2"; logical = true; write = false; break;
                 case 0x9: res = "a ^ op2"; logical = true; write = false; break;
-                case 0xA: res = std::string("g.alu_sub(a, op2, 1, ") + f + ")"; write = false; break;
-                case 0xB: res = std::string("g.alu_add(a, op2, 0, ") + f + ")"; write = false; break;
+                case 0xA: res = std::string("g.alu_sub(a, op2, 1, ") + (s ? "true" : "false") + ")"; write = false; break;
+                case 0xB: res = std::string("g.alu_add(a, op2, 0, ") + (s ? "true" : "false") + ")"; write = false; break;
                 case 0xC: res = "a | op2"; logical = true; break;
                 case 0xD: res = "op2"; logical = true; break;
                 case 0xE: res = "a & ~op2"; logical = true; break;
                 case 0xF: res = "~op2"; logical = true; break;
             }
             o << "u32 res = " << res << "; ";
-            if (logical && s) o << "g.set_nz(res); g.cpsr_ = (g.cpsr_ & ~" << kC << ") | (sc ? " << kC << " : 0); ";
-            if (write) o << R(rd) << " = res; ";
-            else o << "(void)res; ";
+            if (logical && (write ? flags : s))
+                o << "g.set_nz(res); g.cpsr_ = (g.cpsr_ & ~" << kC << ") | (sc ? " << kC << " : 0); ";
+            if (!write) o << "(void)res; ";
+            else if (rd == 15) o << (s ? "g.set_cpsr(g.get_spsr()); " : "") << "g.set_pc(res); ";
+            else o << R(rd) << " = res; ";
             o << "}";
             return o.str();
         }
@@ -432,7 +488,6 @@ std::string arm_body(u32 pc, u32 op, bool& native) {
             bool pre = op & (1u << 24), up = op & (1u << 23), byte = op & (1u << 22);
             bool wb = op & (1u << 21), load = op & (1u << 20);
             u32 rn = (op >> 16) & 15, rd = (op >> 12) & 15;
-            if (rd == 15) return generic();
             o << "{ ";
             if (op & (1u << 25))
                 o << "u32 c = (g.cpsr_ >> 29) & 1; u32 off = cpu_ops::shift_imm(" << R(op & 15) << ", " << ((op >> 5) & 3)
@@ -444,21 +499,27 @@ std::string arm_body(u32 pc, u32 op, bool& native) {
             if (load) {
                 o << "u32 v = " << (byte ? "g.read8(addr)" : "g.load32_rot(addr)") << "; ";
                 if (!pre || wb) o << R(rn) << " = moved; ";
-                o << R(rd) << " = v; g.cycles_ += 1; }";
+                o << (rd == 15 ? std::string("g.set_pc(v);") : R(rd) + " = v;") << " g.cycles_ += 1; }";
             } else {
-                o << "u32 v = " << R(rd) << "; ";
+                o << "u32 v = " << R(rd) << (rd == 15 ? " + 4" : "") << "; ";
                 o << (byte ? "g.write8(addr, u8(v)); " : "g.write32(addr & ~3u, v); ");
                 if (!pre || wb) o << R(rn) << " = moved; ";
                 o << "}";
             }
             return o.str();
         }
-        if ((op & 0x0E000000) == 0x08000000) {  // block transfer
-            bool pre = op & (1u << 24), up = op & (1u << 23), s = op & (1u << 22);
-            bool wb = op & (1u << 21), load = op & (1u << 20);
-            u32 rn = (op >> 16) & 15, list = op & 0xFFFF;
-            if (s || list == 0 || (list & 0x8000) || rn == 15) return generic();
-            u32 bytes = u32(__builtin_popcount(list)) * 4;
+        if ((op & 0x0E000000) == 0x08000000) {  // block transfer, as Gba::arm_block_transfer
+            const bool pre = op & (1u << 24), up = op & (1u << 23), s = op & (1u << 22);
+            const bool wb = op & (1u << 21), load = op & (1u << 20);
+            const u32 rn = (op >> 16) & 15;
+            u32 list = op & 0xFFFF, bytes;
+            if (list == 0) {  // ARM7 quirk: empty list transfers r15 and moves the base by 0x40
+                list = 0x8000;
+                bytes = 0x40;
+            } else {
+                bytes = u32(__builtin_popcount(list)) * 4;
+            }
+            const bool user = s && !(load && (list & 0x8000));
             o << "{ u32 base = " << R(rn) << "; u32 addr = ";
             if (up) o << (pre ? "base + 4" : "base");
             else o << "base - " << bytes << "u" << (pre ? "" : " + 4");
@@ -466,19 +527,27 @@ std::string arm_body(u32 pc, u32 op, bool& native) {
               << __builtin_popcount(list) << "; ";
             if (load) {
                 if (wb) o << R(rn) << " = new_base; ";
-                for (u32 i = 0; i < 16; ++i)
-                    if (list & (1u << i)) o << R(i) << " = g.read32(addr & ~3u); addr += 4; ";
+                for (u32 i = 0; i < 16; ++i) {
+                    if (!(list & (1u << i))) continue;
+                    o << "{ u32 v = g.read32(addr & ~3u); addr += 4; ";
+                    if (user) o << "g.set_user_reg(" << i << ", v); ";
+                    else if (i == 15) o << (s ? "g.set_cpsr(g.get_spsr()); " : "") << "g.set_pc(v); ";
+                    else o << R(i) << " = v; ";
+                    o << "} ";
+                }
             } else {
                 bool first = true;
                 for (u32 i = 0; i < 16; ++i) {
                     if (!(list & (1u << i))) continue;
-                    std::string v = (i == rn && wb) ? (first ? "base" : "new_base") : R(i);
+                    std::string v = user ? "g.user_reg(" + std::to_string(i) + ")" : R(i);
+                    if (i == 15) v = "(" + v + " + 4)";
+                    if (i == rn && wb) v = first ? "base" : "new_base";
                     o << "g.write32(addr & ~3u, " << v << "); addr += 4; ";
                     first = false;
                 }
                 if (wb) o << R(rn) << " = new_base; ";
             }
-            o << "}";
+            o << "(void)addr; }";
             return o.str();
         }
         return "";  // coprocessor / undefined: ignored, as in the interpreter

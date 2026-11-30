@@ -8,11 +8,14 @@ Path: hybrid first. Compiled code takes over block by block, the interpreter cov
 compiled yet, and every step is designed to shrink that share toward zero. That includes the hard
 parts: indirect jumps, code that runs from RAM, and BIOS calls.
 
-Status: step 6. In builds made with `-DKNID_RECOMP=ON`, every instruction the game ran in testing
+Status: step 8. In builds made with `-DKNID_RECOMP=ON`, every instruction the game ran in testing
 ran as code generated from the user's ROM (and the user's BIOS, if `gba_bios.bin` is in the source
 folder): 0 interpreted instructions over 8,000 frames of scripted play, 6,000 frames of random
-input, with either BIOS, and from a saved state. The interpreter is still there as a fallback for
-anything not found. Default builds use the interpreter in `src/gba/cpu.cpp` only. This page is the plan and the rules the work follows.
+input, with either BIOS, and from a saved state. Every instruction form is translated, so compiled
+code never calls into the interpreter. With `-DKNID_RECOMP_ONLY=ON` there is no interpreter
+fallback at all while compiled code is on: missing code stops the game with an error naming the
+address. Without it, the interpreter remains as a safety net. Default builds use the interpreter in
+`src/gba/cpu.cpp` only, and the interpreter stays in every build as the reference for the tests. This page is the plan and the rules the work follows.
 
 ## Trying it
 
@@ -22,6 +25,8 @@ cmake --build build-recomp
 build-recomp/knid_lockstep --rom "Kirby - Nightmare in Dream Land.gba" --frames 8000
 build-recomp/knid
 ```
+
+Add `-DKNID_RECOMP_ONLY=ON` for the build with no interpreter fallback.
 
 The ROM is read from the source folder by default (`-DKNID_RECOMP_ROM=...` to change it). The
 build runs `knid_recomp`, which plays 6,000 frames of scripted input in the interpreter
@@ -155,4 +160,16 @@ user's machine from their own ROM; how releases do that is an open decision.
    otherwise).
 7. Done: batched timing. Headless 3,000 frames: 571 fps (interpreter build 425 fps); the CPU is no
    longer the main cost, video rendering is. Lockstep identical in every run, 0 interpreted.
-8. Interpreter-free build: the interpreter removed from the play path and kept only for tests.
+8. Done: every instruction form translated (no calls to the interpreter's execute from compiled
+   code), and `KNID_RECOMP_ONLY`, a build with no interpreter fallback while compiled code is on.
+   Lockstep identical with 0 interpreted instructions, including 3 x 20,000 frames of random play.
+   Coverage is only as good as the scripted play and the static trace: code that neither reaches
+   stops that build with an error (the build with the fallback runs it in the interpreter).
+
+## Open questions
+
+- Releases: compiled code is derived from the ROM, so it cannot ship in a release. A release that
+  uses it has to generate and compile it on the player's machine from their own ROM, which needs a
+  C++ compiler there, or ship the interpreter as today.
+- More play coverage (later levels, bosses, minigames) before `KNID_RECOMP_ONLY` is safe for play:
+  recording real play sessions into the generator's input is the natural next step.

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <iostream>
 
 namespace knid::gba {
@@ -108,6 +109,13 @@ int Gba::step() {
                 return n;
             }
         }
+#if KNID_RECOMP_ONLY
+        // Interpreter-free build: there is nothing to fall back to.
+        std::fprintf(stderr,
+                     "knid: no recompiled code for %08X (%s); this build has no interpreter fallback.\n%s\n",
+                     pc_, (cpsr_ & 0x20) ? "Thumb" : "ARM", debug_state().c_str());
+        std::abort();
+#endif
     }
     cpu_step();
     tick(std::max<u32>(cycles_, 1));
