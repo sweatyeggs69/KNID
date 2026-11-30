@@ -1,7 +1,6 @@
 #pragma once
-// knid_gba: Game Boy Advance runtime that runs the game. Today every instruction goes through the
-// ARM7TDMI interpreter in cpu.cpp; no game code is recompiled yet (see docs/recompilation.md).
-// Also here: memory bus, PPU, APU, DMA, timers and a high-level emulation of the
+// knid_gba: Game Boy Advance runtime used to run the game while the static recompiler is built.
+// ARM7TDMI interpreter, memory bus, PPU, APU, DMA, timers and a high-level emulation of the
 // BIOS calls (no Nintendo BIOS is needed or shipped). No SDL dependency.
 
 #include <array>
@@ -48,11 +47,7 @@ enum Key : u16 {
     kKeyL = 1 << 9,
 };
 
-struct Recomp;
-
 class Gba {
-    friend struct Recomp;  // generated code (recomp.h)
-
 public:
     // save_path: battery save file (SRAM). Loaded if it exists, written by flush_save().
     Gba(std::vector<u8> rom, std::filesystem::path save_path);
@@ -71,28 +66,6 @@ public:
     void reset();
     // Runs until the start of the next VBlank, so framebuffer() holds a complete frame.
     void run_frame();
-    // Debug/test hook: one iteration of run_frame()'s loop (one instruction, or one idle tick
-    // while halted). Returns the number of instructions executed (0 or 1). run_frame() is exactly
-    // a loop over step(), so stepping reproduces it; used to find the first instruction at which
-    // two machines diverge (tools/knid_lockstep).
-    int step();
-    // Recompiled code (docs/recompilation.md). Builds made with KNID_RECOMP=ON contain C++ generated
-    // from the user's ROM; set_recomp(true) turns it on if this machine's ROM is the one it was
-    // generated from, and returns whether it is on. Off by default and in builds without it. It
-    // changes nothing observable: compiled code stops only at instruction boundaries, so states,
-    // saves and timing are the same as the interpreter's.
-    bool set_recomp(bool on);
-    bool recomp() const { return recomp_; }
-    // Debug: compiled code returns after every instruction (lockstep uses it to pinpoint a difference).
-    void set_recomp_single_step(bool on) { recomp_single_ = on; }
-    // Instructions run so far by compiled code and by the interpreter (not machine state).
-    struct RecompStats { u64 compiled = 0, interpreted = 0; };
-    RecompStats recomp_stats() const { return recomp_stats_; }
-    // True once step() has reached the start of VBlank.
-    bool frame_done() const { return frame_done_; }
-    // run_frame() is start_frame(), step() until frame_done(), finish_frame(). For tools that step.
-    void start_frame() { frame_done_ = false; }
-    void finish_frame();
     // 240x160 pixels, BGR555 (GBA native, bit 15 unused).
     const u16* framebuffer() const { return frame_.data(); }
     // Widescreen: extra columns per side to render (0 = off, the default). framebuffer() is
@@ -114,26 +87,16 @@ public:
     // state (widescreen margin/output, per-line scratch buffers) is not included.
     std::vector<u8> save_state() const;
     bool load_state(const std::vector<u8>& data, std::string* error = nullptr);
-    // Names the state field holding byte `offset` of save_state() data (for diagnostics).
-    static std::string state_field_at(size_t offset);
 
     u64 frame_count() const { return frame_count_; }
     // Read-only views of game memory (for achievements and tools).
     std::span<const u8> iwram() const { return iwram_; }
     std::span<const u8> ewram() const { return ewram_; }
     std::span<const u8> sram() const { return sram_; }
-    std::span<const u8> bios() const { return bios_; }  // the user's BIOS, or the HLE stubs
     // Writable work RAM, for the cheats menu. Call between frames.
-    std::span<u8> iwram_mut() { iwram_touch_all(); return iwram_; }
+    std::span<u8> iwram_mut() { return iwram_; }
     std::span<u8> ewram_mut() { return ewram_; }
     std::string debug_state() const;
-    // CPU registers for lockstep comparison: r0-r15 (r15 = pipeline value), cpsr, next pc.
-    struct CpuRegs {
-        std::array<u32, 16> r;
-        u32 cpsr, pc;
-        bool operator==(const CpuRegs&) const = default;
-    };
-    CpuRegs cpu_regs() const { return {r_, cpsr_, pc_}; }
     // Logs unimplemented BIOS calls / unusual events to stderr when true.
     bool verbose = false;
 
@@ -265,31 +228,6 @@ private:
     bool halted_ = false;
     bool intr_wait_ = false;  // an IntrWait SWI is waiting and will be re-executed
     u32 bios_latch_ = 0xE129F000;
-    bool recomp_ = false;  // not machine state: never saved
-    RecompStats recomp_stats_;
-    bool recomp_single_ = false;
-    s8 recomp_bios_ok_ = -1;  // compiled BIOS-region code matches bios_ (-1: not checked yet)
-    // Batched timing in compiled code (recomp.h): cycles run but not yet passed to tick(), and how
-    // many more can run before the next timer/video/sound event (0 = recompute). Always 0 outside
-    // compiled code, so the interpreter is unaffected.
-    u32 recomp_pending_ = 0, recomp_budget_ = 0;
-    // Catches the peripherals up before anything that can see or change them (IO access, BIOS
-    // calls); the budget is recomputed afterwards since such an access can move the next event.
-    void recomp_sync() {
-        if (recomp_pending_) {
-            const u32 c = recomp_pending_;
-            recomp_pending_ = 0;
-            tick(c);
-        }
-        recomp_budget_ = 0;
-    }
-    // Write counters for each 256-byte page of IWRAM, so compiled copies of code that runs from
-    // IWRAM know when to check the bytes again (recomp.h). Only ever increase. Not machine state.
-    std::array<u32, 0x80> iwram_gen_{};
-    void iwram_touch(u32 a) { ++iwram_gen_[(a & 0x7FFF) >> 8]; }
-    void iwram_touch_all() { for (u32& g : iwram_gen_) ++g; }
-    std::vector<u64> ram_snap_;  // per compiled IWRAM block: page counters when last verified
-    std::vector<u8> ram_ok_;     // per compiled IWRAM block: the bytes matched at that point
     u32 last_fetch_ = 0;
     std::array<u32, 16> wait_n_{}, wait_s_{};  // per region (addr >> 24): 16-bit access cycles
 

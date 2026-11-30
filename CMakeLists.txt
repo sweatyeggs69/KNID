@@ -86,74 +86,21 @@ else()
 endif()
 
 # GBA runtime (interpreter, PPU, APU, BIOS HLE). No SDL dependency.
-add_library(knid_gba_obj OBJECT
+add_library(knid_gba STATIC
     src/gba/apu.cpp
     src/gba/bios.cpp
     src/gba/bus.cpp
     src/gba/cpu.cpp
     src/gba/ppu.cpp
-    src/gba/recomp.cpp
     src/gba/state.cpp
     src/gba/system.cpp
     src/gba/wide_level.cpp
 )
-target_include_directories(knid_gba_obj PUBLIC src)
-if(MSVC)
-    target_compile_options(knid_gba_obj PRIVATE /W4)
-else()
-    target_compile_options(knid_gba_obj PRIVATE -Wall -Wextra)
-endif()
-
-# Interpreter only: no recompiled code (used by the generator itself).
-add_library(knid_gba_interp STATIC $<TARGET_OBJECTS:knid_gba_obj> src/gba/recomp_none.cpp)
-target_include_directories(knid_gba_interp PUBLIC src)
-
-# Recompiled code (docs/recompilation.md). The C++ is generated at build time from the user's ROM
-# into the build folder; it is derived from the ROM, so it is never committed or shipped.
-option(KNID_RECOMP "Build recompiled game code from the user's ROM (needs the ROM at build time)" OFF)
-set(KNID_RECOMP_ROM "${PROJECT_SOURCE_DIR}/Kirby - Nightmare in Dream Land.gba" CACHE FILEPATH
-    "ROM to generate recompiled code from (KNID_RECOMP)")
-set(KNID_RECOMP_FRAMES 6000 CACHE STRING "Frames of scripted play used to find the code (KNID_RECOMP)")
-set(KNID_RECOMP_BIOS "${PROJECT_SOURCE_DIR}/gba_bios.bin" CACHE FILEPATH
-    "Optional: the user's GBA BIOS, so its code is compiled too (KNID_RECOMP; skipped if missing)")
-option(KNID_RECOMP_ONLY "With KNID_RECOMP: no interpreter fallback while compiled code is on (stops with an error if code is missing)" OFF)
-if(KNID_RECOMP_ONLY)
-    if(NOT KNID_RECOMP)
-        message(FATAL_ERROR "KNID_RECOMP_ONLY needs KNID_RECOMP=ON")
-    endif()
-    target_compile_definitions(knid_gba_obj PRIVATE KNID_RECOMP_ONLY=1)
-endif()
-if(KNID_RECOMP)
-    add_executable(knid_recomp tools/knid_recomp/main.cpp)
-    target_link_libraries(knid_recomp PRIVATE knid_gba_interp knid_core)
-    set(KNID_RECOMP_DIR "${CMAKE_BINARY_DIR}/recomp")
-    set(KNID_RECOMP_SOURCES "${KNID_RECOMP_DIR}/recomp_table.cpp")
-    foreach(i RANGE 7)
-        list(APPEND KNID_RECOMP_SOURCES "${KNID_RECOMP_DIR}/recomp_${i}.cpp")
-    endforeach()
-    set(KNID_RECOMP_ARGS --rom "${KNID_RECOMP_ROM}" --out "${KNID_RECOMP_DIR}" --frames ${KNID_RECOMP_FRAMES})
-    set(KNID_RECOMP_DEPS knid_recomp "${KNID_RECOMP_ROM}")
-    if(EXISTS "${KNID_RECOMP_BIOS}")
-        list(APPEND KNID_RECOMP_ARGS --bios "${KNID_RECOMP_BIOS}")
-        list(APPEND KNID_RECOMP_DEPS "${KNID_RECOMP_BIOS}")
-    endif()
-    add_custom_command(
-        OUTPUT ${KNID_RECOMP_SOURCES}
-        COMMAND knid_recomp ${KNID_RECOMP_ARGS}
-        DEPENDS ${KNID_RECOMP_DEPS}
-        COMMENT "Generating recompiled code from the ROM"
-        VERBATIM)
-    add_library(knid_gba STATIC $<TARGET_OBJECTS:knid_gba_obj> ${KNID_RECOMP_SOURCES})
-    target_compile_definitions(knid_gba PUBLIC KNID_RECOMP=1)
-    if(NOT MSVC)
-        set_source_files_properties(${KNID_RECOMP_SOURCES} PROPERTIES COMPILE_OPTIONS "-w")
-    endif()
-else()
-    add_library(knid_gba STATIC $<TARGET_OBJECTS:knid_gba_obj> src/gba/recomp_none.cpp)
-endif()
 target_include_directories(knid_gba PUBLIC src)
-if(KNID_RECOMP_ONLY)
-    target_compile_definitions(knid_gba PUBLIC KNID_RECOMP_ONLY=1)
+if(MSVC)
+    target_compile_options(knid_gba PRIVATE /W4)
+else()
+    target_compile_options(knid_gba PRIVATE -Wall -Wextra)
 endif()
 
 # SDL3: use a system install if present (brew install sdl3, pacman -S sdl3, vcpkg), else fetch it.
@@ -411,16 +358,6 @@ if(KNID_BUILD_TESTS)
         KNID_TEST_BIOS="${PROJECT_SOURCE_DIR}/gba_bios.bin")
     add_test(NAME save_state_determinism COMMAND knid_state_test)
     set_tests_properties(save_state_determinism PROPERTIES SKIP_RETURN_CODE 77)
-    add_executable(knid_state_format_test tests/state_format_test.cpp)
-    target_link_libraries(knid_state_format_test PRIVATE knid_gba)
-    add_test(NAME save_state_format COMMAND knid_state_format_test)
-    # Lockstep: reference interpreter vs. candidate, reporting the first differing instruction.
-    # Uses the user's own ROM when it sits in the source folder; skipped otherwise.
-    add_executable(knid_lockstep tools/knid_lockstep/main.cpp)
-    target_link_libraries(knid_lockstep PRIVATE knid_gba knid_core)
-    add_test(NAME lockstep COMMAND knid_lockstep --frames 1800
-             --rom "${PROJECT_SOURCE_DIR}/Kirby - Nightmare in Dream Land.gba")
-    set_tests_properties(lockstep PROPERTIES SKIP_RETURN_CODE 77)
     if(TARGET knid_launcher)
         # RetroAchievements glue against canned server replies (offline).
         add_executable(knid_achievements_test tests/achievements_test.cpp)
