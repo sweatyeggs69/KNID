@@ -70,9 +70,14 @@ std::vector<u8> read_file(const std::string& path) {
     return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
 }
 
+bool g_bios_boot = false;  // --bios-boot: start in the BIOS intro, as the app does with a BIOS
+
 std::unique_ptr<Gba> make(const std::vector<u8>& rom, const std::vector<u8>& bios) {
     auto g = std::make_unique<Gba>(rom, std::filesystem::path{});  // >500 KB: never on the stack
-    if (!bios.empty()) g->use_bios(bios);
+    if (!bios.empty()) {
+        g->use_bios(bios);
+        g->set_bios_boot(g_bios_boot);
+    }
     g->reset();
     return g;
 }
@@ -161,9 +166,10 @@ int main(int argc, char** argv) {
         else if (a == "--state") state_path = next();
         else if (a == "--frames") frames = std::atol(next().c_str());
         else if (a == "--random") g_random = unsigned(std::atol(next().c_str()));
+        else if (a == "--bios-boot") g_bios_boot = true;
         else {
             std::fprintf(stderr,
-                         "usage: knid_lockstep [--rom game.gba] [--bios gba_bios.bin] [--state file] [--frames N] [--random seed]\n"
+                         "usage: knid_lockstep [--rom game.gba] [--bios gba_bios.bin] [--state file] [--frames N] [--random seed] [--bios-boot]\n"
                          "Runs the reference interpreter and the candidate side by side and reports the\n"
                          "first difference. Exit 0 = identical, 1 = difference, 77 = ROM not available.\n");
             return 2;

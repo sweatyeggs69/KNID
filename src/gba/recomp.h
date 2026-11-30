@@ -26,16 +26,18 @@ struct Recomp {
         u32 addr;
         bool thumb;
         Block block;
+        u8 bios = 0;  // BIOS-region code: 1 = built-in HLE stubs, 2 = the user's BIOS
     };
 
     // Provided by the generated code, or by recomp_none.cpp in builds without it.
     static std::span<const Entry> entries();
     static u64 rom_hash();  // hash() of the ROM the code was generated from (0 = no code)
     static u32 ram_blocks();  // number of IWRAM blocks (each has its own verification slot)
+    static u64 bios_hash(int kind);  // hash() of the BIOS image the BIOS-region code came from
 
-    static u64 hash(const std::vector<u8>& rom);  // FNV-1a, 64-bit
+    static u64 hash(std::span<const u8> data);  // FNV-1a, 64-bit
     static bool matches(const std::vector<u8>& rom);
-    static Block find(u32 pc, bool thumb);  // nullptr if pc has no compiled code
+    static Block find(Gba& g, u32 pc, bool thumb);  // nullptr if pc has no compiled code
 
     // The generator emits specialisations of this, one per block.
     template <u32 Id>
@@ -61,6 +63,8 @@ struct Recomp {
         g.last_fetch_ = op;
         g.r_[15] = pc + 8;
     }
+    // Fetches from the BIOS region also update the BIOS read latch (as Gba::fetch16/fetch32).
+    static void bios_latch(Gba& g, u32 v) { g.bios_latch_ = v; }
     // The rest of Gba::step(). Returns true when the block must hand back to the dispatcher.
     // Out of line (recomp.cpp): it follows every compiled instruction, so inlining it would make
     // the generated code several times larger for little gain.
