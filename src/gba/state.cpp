@@ -2,7 +2,9 @@
 // the struct sizes guards against loading a state from a build with a different layout.
 #include "gba.h"
 
+#include <cstdio>
 #include <cstring>
+#include <utility>
 #include <type_traits>
 
 namespace knid::gba {
@@ -164,6 +166,29 @@ bool Gba::load_state(const std::vector<u8>& data, std::string* error) {
     sram_dirty_frames_ = 0;
     wide_level_ = {};
     return true;
+}
+
+// Header: magic (8), version (4), fingerprint (4), BIOS mode (1), then the fields in order.
+std::string Gba::state_field_at(size_t offset) {
+    if (offset < 8) return "magic";
+    if (offset < 12) return "version";
+    if (offset < 16) return "fingerprint";
+    if (offset < 17) return "real_bios_";
+    size_t pos = 17;
+    std::string name;
+    char buf[32];
+#define KNID_FIELD_AT(m)                                                                          \
+    if (name.empty()) {                                                                           \
+        size_t size = sizeof(std::declval<Gba&>().m);                                             \
+        if (offset < pos + size) {                                                                \
+            std::snprintf(buf, sizeof buf, "+0x%zX", offset - pos);                               \
+            name = std::string(#m) + buf;                                                         \
+        }                                                                                         \
+        pos += size;                                                                              \
+    }
+    KNID_STATE_FIELDS(KNID_FIELD_AT)
+#undef KNID_FIELD_AT
+    return name.empty() ? "past the end" : name;
 }
 
 #undef KNID_STATE_FIELDS

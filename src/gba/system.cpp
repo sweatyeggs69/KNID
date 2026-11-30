@@ -82,21 +82,24 @@ u32 Gba::cycles_until_event() const {
     return std::max<u32>(c, 1);
 }
 
+int Gba::step() {
+    if (halted_) {
+        u16 ie = io16(io_, 0x200), iflag = io16(io_, 0x202);
+        if (ie & iflag) {
+            halted_ = false;
+        } else {
+            tick(cycles_until_event());
+            return 0;
+        }
+    }
+    cpu_step();
+    tick(std::max<u32>(cycles_, 1));
+    return 1;
+}
+
 void Gba::run_frame() {
     frame_done_ = false;
-    while (!frame_done_) {
-        if (halted_) {
-            u16 ie = io16(io_, 0x200), iflag = io16(io_, 0x202);
-            if (ie & iflag) {
-                halted_ = false;
-            } else {
-                tick(cycles_until_event());
-                continue;
-            }
-        }
-        cpu_step();
-        tick(std::max<u32>(cycles_, 1));
-    }
+    while (!frame_done_) step();
     ++frame_count_;
     if (sram_dirty_ && ++sram_dirty_frames_ >= 60) flush_save();
 }

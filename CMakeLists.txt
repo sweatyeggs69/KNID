@@ -358,6 +358,16 @@ if(KNID_BUILD_TESTS)
         KNID_TEST_BIOS="${PROJECT_SOURCE_DIR}/gba_bios.bin")
     add_test(NAME save_state_determinism COMMAND knid_state_test)
     set_tests_properties(save_state_determinism PROPERTIES SKIP_RETURN_CODE 77)
+    add_executable(knid_state_format_test tests/state_format_test.cpp)
+    target_link_libraries(knid_state_format_test PRIVATE knid_gba)
+    add_test(NAME save_state_format COMMAND knid_state_format_test)
+    # Lockstep: reference interpreter vs. candidate, reporting the first differing instruction.
+    # Uses the user's own ROM when it sits in the source folder; skipped otherwise.
+    add_executable(knid_lockstep tools/knid_lockstep/main.cpp)
+    target_link_libraries(knid_lockstep PRIVATE knid_gba knid_core)
+    add_test(NAME lockstep COMMAND knid_lockstep --frames 1800
+             --rom "${PROJECT_SOURCE_DIR}/Kirby - Nightmare in Dream Land.gba")
+    set_tests_properties(lockstep PROPERTIES SKIP_RETURN_CODE 77)
     if(TARGET knid_launcher)
         # RetroAchievements glue against canned server replies (offline).
         add_executable(knid_achievements_test tests/achievements_test.cpp)
