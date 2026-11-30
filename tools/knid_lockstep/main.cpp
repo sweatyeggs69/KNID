@@ -30,9 +30,30 @@ using knid::gba::u8;
 
 constexpr long kFullEvery = 2048;
 
+// --random N: after the menus, random input (held for 10-40 frames at a time) from seed N
+// instead of the walk-and-jump script, to exercise code the recompiler's own script never ran.
+unsigned g_random = 0;
+
+u16 random_keys(long f) {
+    using namespace knid::gba;
+    long block = f / 10;
+    unsigned x = g_random * 2654435761u ^ unsigned(block / 3) * 40503u;
+    x ^= x >> 13; x *= 0x5bd1e995u; x ^= x >> 15;
+    u16 k = 0;
+    switch (x % 6) { case 0: k = kKeyRight; break; case 1: k = kKeyLeft; break; case 2: k = kKeyUp; break;
+                     case 3: k = kKeyDown; break; case 4: k = kKeyRight | kKeyUp; break; default: break; }
+    if ((x >> 8) % 3 == 0) k |= kKeyA;
+    if ((x >> 10) % 4 == 0) k |= kKeyB;
+    if ((x >> 12) % 9 == 0) k |= kKeyR;
+    if ((x >> 14) % 9 == 0) k |= kKeyL;
+    if ((x >> 16) % 50 == 0 && f % 10 < 3) k |= kKeyStart;
+    return k;
+}
+
 // Same scripted input as tests/state_test.cpp: boot, menus, then walk and jump.
 u16 keys_for(long f) {
     using namespace knid::gba;
+    if (g_random && f >= 1300) return random_keys(f);
     if (f >= 650 && f < 656) return kKeyStart;
     if ((f >= 800 && f < 806) || (f >= 950 && f < 956) || (f >= 1100 && f < 1106)) return kKeyA;
     if (f >= 1300) {
@@ -139,9 +160,10 @@ int main(int argc, char** argv) {
         else if (a == "--bios") bios_path = next();
         else if (a == "--state") state_path = next();
         else if (a == "--frames") frames = std::atol(next().c_str());
+        else if (a == "--random") g_random = unsigned(std::atol(next().c_str()));
         else {
             std::fprintf(stderr,
-                         "usage: knid_lockstep [--rom game.gba] [--bios gba_bios.bin] [--state file] [--frames N]\n"
+                         "usage: knid_lockstep [--rom game.gba] [--bios gba_bios.bin] [--state file] [--frames N] [--random seed]\n"
                          "Runs the reference interpreter and the candidate side by side and reports the\n"
                          "first difference. Exit 0 = identical, 1 = difference, 77 = ROM not available.\n");
             return 2;

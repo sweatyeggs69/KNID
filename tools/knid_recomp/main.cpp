@@ -4,8 +4,10 @@
 // never be committed or published.
 //
 // Which addresses are code: the tool runs the game in the interpreter with a scripted input and
-// records every instruction that executes in ROM or IWRAM (in ARM or Thumb). Only those addresses are
-// compiled; anything else stays with the interpreter. Recorded code is grouped into runs of
+// records every instruction that executes in ROM or IWRAM (in ARM or Thumb). A static trace then
+// follows direct branches and calls from that code and from code pointers stored in the ROM, so
+// code the scripted play never reached is compiled too. Anything not found stays with the
+// interpreter. Recorded code is grouped into runs of
 // consecutive instructions, and each run becomes one function that can be entered at any of its
 // instructions (see src/gba/recomp.h for what each compiled instruction does).
 //
@@ -273,6 +275,54 @@ std::string thumb_body(u32 pc, u16 op, bool& native) {
 
 // One ARM instruction at `pc`, mirroring Gba::exec_arm (same decode order) with the operands
 // folded in. Rarer forms call the interpreter's execute for that one instruction.
+// Static trace of Thumb code in the ROM, from known code (what ran, pointers in the ROM) along
+// direct branches and calls. A wrong guess is harmless for correctness: a compiled instruction
+// does exactly what the interpreter does with the same bytes, so compiling data only costs code
+// size. Paths stop at encodings the ARM7TDMI cannot run and at instructions that end the flow.
+long trace_thumb(const std::vector<u8>& rom, std::vector<u8>& seen, const std::vector<u32>& seeds) {
+    auto rd16 = [&](u32 a) { u32 o = a - kRomBase; return u16(rom[o] | (rom[o + 1] << 8)); };
+    auto in_rom = [&](u32 a) { return a >= kRomBase && a - kRomBase + 1 < rom.size(); };
+    std::vector<u8> traced(rom.size() / 2);
+    std::vector<u32> work(seeds);
+    long added = 0;
+    auto mark = [&](u32 a) {
+        traced[(a - kRomBase) >> 1] = 1;
+        if (!seen[(a - kRomBase) >> 1]) { seen[(a - kRomBase) >> 1] = 1; ++added; }
+    };
+    while (!work.empty()) {
+        u32 pc = work.back();
+        work.pop_back();
+        for (;;) {
+            if (!in_rom(pc) || traced[(pc - kRomBase) >> 1]) break;
+            const u16 op = rd16(pc);
+            if ((op & 0xF800) == 0xE800) break;                      // BLX suffix (ARMv5)
+            if ((op & 0xFF00) == 0xDE00) break;                      // undefined
+            if ((op & 0xF000) == 0xB000 && (op & 0x0F00) != 0 && (op & 0x0600) != 0x0400) break;  // bkpt etc.
+            if ((op & 0xF800) == 0xF000) {  // BL: prefix and suffix
+                if (!in_rom(pc + 2) || (rd16(pc + 2) & 0xF800) != 0xF800) break;
+                u32 hi = u32(s32(u32(op & 0x7FF) << 21) >> 9), lo = (rd16(pc + 2) & 0x7FF) << 1;
+                mark(pc);
+                mark(pc + 2);
+                work.push_back(pc + 4 + hi + lo);
+                pc += 4;
+                continue;
+            }
+            mark(pc);
+            if ((op & 0xF800) == 0xE000) {  // B
+                work.push_back(pc + 4 + u32(s32(u32(op & 0x7FF) << 21) >> 20));
+                break;
+            }
+            if ((op & 0xF000) == 0xD000 && (op & 0x0F00) < 0x0E00)  // B<cond>
+                work.push_back(pc + 4 + u32(s32(s8(op & 0xFF)) * 2));
+            if ((op & 0xFF00) == 0x4700) break;                                    // BX
+            if ((op & 0xFC00) == 0x4400 && (op & 0x0300) != 0x0100 && (op & 0x87) == 0x87) break;  // add/mov pc
+            if ((op & 0xFF00) == 0xBD00) break;                                    // pop {.., pc}
+            pc += 2;
+        }
+    }
+    return added;
+}
+
 std::string arm_body(u32 pc, u32 op, bool& native) {
     native = true;
     auto R = [](u32 i) { return "g.r_[" + std::to_string(i) + "]"; };
@@ -439,14 +489,16 @@ std::string arm_body(u32 pc, u32 op, bool& native) {
 int main(int argc, char** argv) {
     std::string rom_path, out_dir;
     long frames = 6000;
+    bool no_static = false;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : ""; };
         if (a == "--rom") rom_path = next();
         else if (a == "--out") out_dir = next();
         else if (a == "--frames") frames = std::atol(next().c_str());
+        else if (a == "--no-static") no_static = true;
         else {
-            std::fprintf(stderr, "usage: knid_recomp --rom game.gba --out dir [--frames N]\n");
+            std::fprintf(stderr, "usage: knid_recomp --rom game.gba --out dir [--frames N] [--no-static]\n");
             return 2;
         }
     }
@@ -517,6 +569,47 @@ int main(int argc, char** argv) {
         runs.back().pcs.push_back(pc);
         runs.back().ops.push_back(op);
     };
+    // Static trace from what ran plus Thumb code pointers stored in the ROM: function pointers
+    // (odd words) and jump table entries (even words), see below.
+    long traced = 0, executed = 0;
+    if (have_rom && !no_static) {
+        std::vector<u32> seeds;
+        std::vector<u8> code_page(rom.size() >> 12);
+        for (size_t i = 0; i < seen_thumb.size(); ++i)
+            if (seen_thumb[i]) { seeds.push_back(kRomBase + u32(i) * 2); code_page[(i * 2) >> 12] = 1; }
+        executed = long(seeds.size());
+        for (size_t o = 0; o + 4 <= rom.size(); o += 4) {
+            u32 w = rd32(kRomBase + u32(o));
+            if ((w >> 24) != 0x08 || (w & 0x00FFFFFF) + 4 > rom.size()) continue;
+            const u32 t = w & ~1u;
+            if (!code_page[(t - kRomBase) >> 12]) {
+                // Outside pages where code ran: only Thumb function pointers to a function entry
+                // (push {..., lr}), which data rarely looks like.
+                if (!(w & 1) || (rd16(t) & 0xFF00) != 0xB500) continue;
+            }
+            seeds.push_back(t);
+        }
+        // Jump tables (the code of a switch): a run of even ROM pointers close to the table, whose
+        // address is loaded from the literal pool right before it (as GCC lays out a Thumb switch).
+        for (size_t o = 0; o + 8 <= rom.size(); o += 4) {
+            const u32 here = kRomBase + u32(o);
+            auto near = [&](u32 w) {
+                return (w >> 24) == 0x08 && !(w & 1) && (w & 0x00FFFFFF) + 2 <= rom.size() &&
+                       (w > here ? w - here : here - w) < 0x10000;
+            };
+            size_t n = 0;
+            while (o + 4 * (n + 1) <= rom.size() && near(rd32(here + u32(4 * n)))) ++n;
+            // The table's own address sits in the literal pool just before it (ldr rN, =table).
+            auto addressed = [&] {
+                for (u32 back = 4; back <= 64 && back <= o; back += 4)
+                    if (rd32(here - back) == here) return true;
+                return false;
+            };
+            if (n >= 1 && addressed())
+                for (size_t i = 0; i < n; ++i) seeds.push_back(rd32(here + u32(4 * i)));
+        }
+        traced = trace_thumb(rom, seen_thumb, seeds);
+    }
     for (size_t i = 0; i < seen_thumb.size(); ++i)
         if (seen_thumb[i]) add(kRomBase + u32(i) * 2, rd16(kRomBase + u32(i) * 2), true, false);
     for (size_t i = 0; i < seen_arm.size(); ++i)
@@ -596,6 +689,8 @@ int main(int argc, char** argv) {
       << "std::span<const Recomp::Entry> Recomp::entries() { return {kEntries, " << entries << "}; }\n"
       << "u64 Recomp::rom_hash() { return " << (have_rom ? knid::gba::Recomp::hash(rom) : 0) << "ull; }\n"
       << "u32 Recomp::ram_blocks() { return " << ram_blocks << "; }\n\n}  // namespace knid::gba\n";
+    std::printf("knid_recomp: Thumb code in ROM: %ld instructions ran during play, %ld more found by the static trace\n",
+                executed, traced);
     std::printf("knid_recomp: %zu functions (%u from IWRAM, %ld instructions; %ld IWRAM addresses left out: code changed)\n"
                 "  Thumb: %ld instructions, %ld translated, %ld via the interpreter's execute\n"
                 "  ARM:   %ld instructions, %ld translated, %ld via the interpreter's execute\n",

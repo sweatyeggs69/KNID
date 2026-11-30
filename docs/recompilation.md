@@ -8,7 +8,7 @@ Path: hybrid first. Compiled code takes over block by block, the interpreter cov
 compiled yet, and every step is designed to shrink that share toward zero. That includes the hard
 parts: indirect jumps, code that runs from RAM, and BIOS calls.
 
-Status: step 3. Builds made with `-DKNID_RECOMP=ON` run over 99.9% of the game's instructions as
+Status: step 4. Builds made with `-DKNID_RECOMP=ON` run over 99.9% of the game's instructions as
 code generated from the user's ROM (with the built-in BIOS; with the user's own BIOS, the BIOS code
 itself is still interpreted). Default builds use the interpreter in `src/gba/cpu.cpp` only. This page is the plan and the rules the work follows.
 
@@ -22,8 +22,11 @@ build-recomp/knid
 ```
 
 The ROM is read from the source folder by default (`-DKNID_RECOMP_ROM=...` to change it). The
-build runs `knid_recomp`, which plays 6,000 frames of scripted input in the interpreter to find the
-code (`-DKNID_RECOMP_FRAMES`), and writes the C++ into `build-recomp/recomp/`. The app turns the
+build runs `knid_recomp`, which plays 6,000 frames of scripted input in the interpreter
+(`-DKNID_RECOMP_FRAMES`) and then traces the ROM statically to find the code, and writes the C++
+into `build-recomp/recomp/` (about 80 MB of C++; the build takes a minute or two and the app
+binary grows to about 65 MB). `knid_lockstep --random <seed>` plays random input instead of the
+script, to check code the generator's own playthrough never reached. The app turns the
 compiled code on by itself when its ROM is the one the code was made from; `knid_lockstep` compares
 it with the interpreter and reports the share that ran compiled.
 
@@ -83,9 +86,13 @@ recompiled from the user's file the same way as the game (generated at build tim
 so it too runs without the interpreter. The IRQ dispatcher in each mode becomes compiled code as
 well.
 
-**Coverage.** Static tracing misses code reached through function pointers. The interpreter can
-record which block entries actually execute during play; that list (derived from the ROM, so kept
-in `generated/`) feeds the generator alongside the static trace. The lockstep tool reports the
+**Coverage.** Two sources. The generator records what executes during scripted play (ROM and
+IWRAM). It then traces Thumb code statically from that code and from code pointers stored in the
+ROM: function pointers (odd words pointing at a `push {..., lr}`, or into pages where code ran)
+and switch jump tables (even pointers right after their own address in a literal pool). It follows
+direct branches and calls and stops at encodings the ARM7TDMI cannot run. Guessing wrong is
+harmless for correctness, since a compiled instruction does exactly what the interpreter does with
+the same bytes; it only costs code size. The lockstep tool reports the
 share of instructions still interpreted, which is the progress measure: it must reach zero.
 
 **Test mode.** `knid_lockstep` runs a reference interpreter and a candidate machine side by side on
@@ -131,9 +138,12 @@ user's machine from their own ROM; how releases do that is an open decision.
    check. Only rare forms (swi, msr/mrs, long multiplies, swp, some writes to pc) still call the
    interpreter's execute, inside compiled blocks. Lockstep identical over 8,000 frames (built-in
    BIOS, 99.99% compiled) and 4,000 frames (real BIOS, 96.7%; the rest is BIOS code).
-4. Coverage that does not depend on one input script: static trace from the ROM (jump tables,
-   pointer tables) plus more play scripts, and code that IWRAM holds at different times.
-5. Indirect jumps without the dispatcher: direct calls between compiled functions where the target
+4. Done: static trace from the ROM (function pointers, jump tables, direct branches and calls).
+   With random input the generator never saw, lockstep stays identical and the interpreted share
+   drops from 2.3% to under 0.01%; what is left is the BIOS (HLE interrupt stub) and a little IWRAM
+   code that the game rewrites between uses.
+5. Smaller output (shared code for the per-instruction bookkeeping) and code that IWRAM holds at
+   different times. Indirect jumps without the dispatcher: direct calls between compiled functions where the target
    is known, the entry-point lookup otherwise.
 6. BIOS: compiled IRQ dispatcher; the user's own BIOS recompiled at build time.
 7. Batched timing inside blocks, with a measured speed-up.
