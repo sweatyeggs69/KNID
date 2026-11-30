@@ -425,6 +425,7 @@ std::optional<std::vector<std::uint8_t>> App::load_bios(std::string* error) {
 std::unique_ptr<gba::Gba> App::make_gba(bool with_save) {
     auto g = std::make_unique<gba::Gba>(rom_.rom.data, with_save ? save_path_for(config_, rom_) : fs::path());
     g->verbose = opt_.verbose;
+    g->set_recomp(true);  // compiled code, in builds made with KNID_RECOMP=ON from this ROM
     std::string err;
     if (auto bios = load_bios(&err)) {
         g->use_bios(std::move(*bios));

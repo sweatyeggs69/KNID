@@ -8,8 +8,24 @@ Path: hybrid first. Compiled code takes over block by block, the interpreter cov
 compiled yet, and every step is designed to shrink that share toward zero. That includes the hard
 parts: indirect jumps, code that runs from RAM, and BIOS calls.
 
-Status: groundwork. Today every instruction of the game runs through the interpreter in
-`src/gba/cpu.cpp`. Nothing is recompiled yet. This page is the plan and the rules the work follows.
+Status: step 2. Builds made with `-DKNID_RECOMP=ON` run about 85% of the game's instructions as
+code generated from the user's ROM; everything else, and all default builds, use the interpreter in
+`src/gba/cpu.cpp`. This page is the plan and the rules the work follows.
+
+## Trying it
+
+```
+cmake -S . -B build-recomp -DCMAKE_BUILD_TYPE=Release -DKNID_RECOMP=ON
+cmake --build build-recomp
+build-recomp/knid_lockstep --rom "Kirby - Nightmare in Dream Land.gba" --frames 8000
+build-recomp/knid
+```
+
+The ROM is read from the source folder by default (`-DKNID_RECOMP_ROM=...` to change it). The
+build runs `knid_recomp`, which plays 6,000 frames of scripted input in the interpreter to find the
+code (`-DKNID_RECOMP_FRAMES`), and writes the C++ into `build-recomp/recomp/`. The app turns the
+compiled code on by itself when its ROM is the one the code was made from; `knid_lockstep` compares
+it with the interpreter and reports the share that ran compiled.
 
 ## What is there today
 
@@ -102,11 +118,14 @@ user's machine from their own ROM; how releases do that is an open decision.
 
 ## Steps
 
-1. Groundwork (this PR): `Gba::step()`, lockstep tool, frozen state format test, corrected comments.
-2. `knid_recomp` generator for ROM Thumb/ARM blocks with exact per-instruction timing, behind a
-   `KNID_RECOMP` build option (off by default); lockstep must stay identical.
-3. Execution coverage recording and the interpreted-share report, to reach code the static trace
-   misses.
+1. Done: `Gba::step()`, lockstep tool, frozen state format test, corrected comments.
+2. Done: `knid_recomp` generator for ROM code with exact per-instruction timing, behind the
+   `KNID_RECOMP` build option (off by default), and the compiled-share report. Code is found by
+   recording what runs during scripted play. Thumb is translated (push/pop, ldmia/stmia and swi
+   still call the interpreter's execute for that one instruction); ARM calls it for every
+   instruction. Lockstep is identical over 8,000 frames (built-in BIOS) and 3,000 (real BIOS).
+3. Translate the remaining Thumb forms and ARM; widen coverage (static trace plus more play
+   scripts) so the code found does not depend on one input script.
 4. Indirect jumps: jump tables and the runtime entry-point lookup.
 5. RAM-resident blocks with the hash guard.
 6. BIOS: compiled IRQ dispatcher; the user's own BIOS recompiled at build time.

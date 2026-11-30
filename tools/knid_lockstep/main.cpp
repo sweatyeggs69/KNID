@@ -1,7 +1,8 @@
 // knid_lockstep: runs two machines on the same ROM and input and reports the first point where
 // they differ. Today both machines are the interpreter, so this checks determinism. It is the
-// harness for the hybrid recompiler: the candidate machine will run compiled code where it has
-// it, and any difference from the interpreter is flagged at the first differing instruction.
+// harness for the recompiler: in builds with KNID_RECOMP=ON the candidate machine runs compiled
+// code where it has it, and any difference from the interpreter is flagged at the first differing
+// instruction.
 //
 // Frames are compared through their full save state (CPU, RAM, VRAM, IO, timers, DMA, sound).
 // On a mismatch both machines go back to the last matching frame and advance one instruction at
@@ -62,8 +63,7 @@ long first_diff(const std::vector<u8>& a, const std::vector<u8>& b) {
     return -1;
 }
 
-// Advances the candidate by one step (later: one compiled block, so possibly several
-// instructions) and the reference by the same number of instructions. Returns that number.
+// Advances the candidate by one step (one compiled block runs several instructions) and the reference by the same number of instructions. Returns that number.
 int step_pair(Gba& ref, Gba& cand) {
     int m = cand.step();
     if (m == 0) return ref.step();  // both idle-tick while halted (or the reference executes 1)
@@ -100,9 +100,11 @@ void localize(Gba& ref, Gba& cand, long frame) {
         std::printf("  could not reproduce the difference by stepping (frame %ld)\n", frame);
         return;
     }
-    // Pass 2: replay up to the window start, then compare the full state every instruction.
+    // Pass 2: replay up to the window start, then compare the full state every instruction, with
+    // compiled code returning after each instruction so the report names the exact one.
     ref.load_state(base_ref);
     cand.load_state(base_cand);
+    cand.set_recomp_single_step(true);
     ref.set_keys(keys_for(frame));
     cand.set_keys(keys_for(frame));
     long done = 0;
@@ -164,6 +166,9 @@ int main(int argc, char** argv) {
     }
     auto ref = make(loaded.rom.data, bios);
     auto cand = make(loaded.rom.data, bios);
+    ref->set_recomp(false);
+    const bool compiled = cand->set_recomp(true);
+    std::printf("candidate: %s\n", compiled ? "compiled code + interpreter" : "interpreter only (no compiled code in this build)");
     long start = 0;
     if (!state_path.empty()) {
         std::vector<u8> st = read_file(state_path);
@@ -199,5 +204,12 @@ int main(int argc, char** argv) {
         last = std::move(sa);
     }
     std::printf("identical for %ld frames%s\n", frames, bios.empty() ? "" : " (real BIOS)");
+    if (compiled) {
+        auto s = cand->recomp_stats();
+        double total = double(s.compiled + s.interpreted);
+        std::printf("candidate ran %.1f%% of instructions as compiled code (%llu compiled, %llu interpreted)\n",
+                    total > 0 ? 100.0 * double(s.compiled) / total : 0.0, (unsigned long long)s.compiled,
+                    (unsigned long long)s.interpreted);
+    }
     return 0;
 }

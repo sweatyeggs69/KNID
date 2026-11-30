@@ -320,6 +320,7 @@ int main(int argc, char** argv) {
     verified.rom = rom;
     auto gba = std::make_unique<knid::gba::Gba>(rom.data, knid::save_path_for(config, verified));
     gba->verbose = opt.verbose;
+    std::printf("Code: %s\n", gba->set_recomp(true) ? "recompiled (with interpreter fallback)" : "interpreter");
     if (!opt.bios.empty()) {
         std::ifstream f(opt.bios, std::ios::binary);
         std::vector<std::uint8_t> bios((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());

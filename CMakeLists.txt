@@ -86,22 +86,57 @@ else()
 endif()
 
 # GBA runtime (interpreter, PPU, APU, BIOS HLE). No SDL dependency.
-add_library(knid_gba STATIC
+add_library(knid_gba_obj OBJECT
     src/gba/apu.cpp
     src/gba/bios.cpp
     src/gba/bus.cpp
     src/gba/cpu.cpp
     src/gba/ppu.cpp
+    src/gba/recomp.cpp
     src/gba/state.cpp
     src/gba/system.cpp
     src/gba/wide_level.cpp
 )
-target_include_directories(knid_gba PUBLIC src)
+target_include_directories(knid_gba_obj PUBLIC src)
 if(MSVC)
-    target_compile_options(knid_gba PRIVATE /W4)
+    target_compile_options(knid_gba_obj PRIVATE /W4)
 else()
-    target_compile_options(knid_gba PRIVATE -Wall -Wextra)
+    target_compile_options(knid_gba_obj PRIVATE -Wall -Wextra)
 endif()
+
+# Interpreter only: no recompiled code (used by the generator itself).
+add_library(knid_gba_interp STATIC $<TARGET_OBJECTS:knid_gba_obj> src/gba/recomp_none.cpp)
+target_include_directories(knid_gba_interp PUBLIC src)
+
+# Recompiled code (docs/recompilation.md). The C++ is generated at build time from the user's ROM
+# into the build folder; it is derived from the ROM, so it is never committed or shipped.
+option(KNID_RECOMP "Build recompiled game code from the user's ROM (needs the ROM at build time)" OFF)
+set(KNID_RECOMP_ROM "${PROJECT_SOURCE_DIR}/Kirby - Nightmare in Dream Land.gba" CACHE FILEPATH
+    "ROM to generate recompiled code from (KNID_RECOMP)")
+set(KNID_RECOMP_FRAMES 6000 CACHE STRING "Frames of scripted play used to find the code (KNID_RECOMP)")
+if(KNID_RECOMP)
+    add_executable(knid_recomp tools/knid_recomp/main.cpp)
+    target_link_libraries(knid_recomp PRIVATE knid_gba_interp knid_core)
+    set(KNID_RECOMP_DIR "${CMAKE_BINARY_DIR}/recomp")
+    set(KNID_RECOMP_SOURCES "${KNID_RECOMP_DIR}/recomp_table.cpp")
+    foreach(i RANGE 7)
+        list(APPEND KNID_RECOMP_SOURCES "${KNID_RECOMP_DIR}/recomp_${i}.cpp")
+    endforeach()
+    add_custom_command(
+        OUTPUT ${KNID_RECOMP_SOURCES}
+        COMMAND knid_recomp --rom "${KNID_RECOMP_ROM}" --out "${KNID_RECOMP_DIR}" --frames ${KNID_RECOMP_FRAMES}
+        DEPENDS knid_recomp "${KNID_RECOMP_ROM}"
+        COMMENT "Generating recompiled code from the ROM"
+        VERBATIM)
+    add_library(knid_gba STATIC $<TARGET_OBJECTS:knid_gba_obj> ${KNID_RECOMP_SOURCES})
+    target_compile_definitions(knid_gba PUBLIC KNID_RECOMP=1)
+    if(NOT MSVC)
+        set_source_files_properties(${KNID_RECOMP_SOURCES} PROPERTIES COMPILE_OPTIONS "-w")
+    endif()
+else()
+    add_library(knid_gba STATIC $<TARGET_OBJECTS:knid_gba_obj> src/gba/recomp_none.cpp)
+endif()
+target_include_directories(knid_gba PUBLIC src)
 
 # SDL3: use a system install if present (brew install sdl3, pacman -S sdl3, vcpkg), else fetch it.
 if(NOT KNID_VENDOR_SDL)
