@@ -23,8 +23,7 @@ inline constexpr std::size_t kRomSize = 8 * 1024 * 1024;
 inline constexpr const char* kExpectedSha1 = "37a476567d133c146fee6b5e2eb0b07a215da6b0";
 
 // Other releases of the game, recognised only so the error message can say what the file is.
-// None of them can run: the port (memory addresses, widescreen, cheats, achievements) targets
-// the USA revision 0 code.
+// None of them can run: the recompiled code is the USA revision 0 code.
 struct OtherRelease {
     const char* sha1;       // exact dump, or nullptr to match on the game code alone
     const char* game_code;  // 0xAC

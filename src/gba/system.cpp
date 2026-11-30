@@ -1,10 +1,8 @@
 // Top level: construction, reset, frame loop/scheduler, interrupts, DMA and timers.
 #include "gba.h"
-#include "recomp.h"
 
 #include <algorithm>
 #include <cstdio>
-#include <cstdlib>
 #include <iostream>
 
 namespace knid::gba {
@@ -25,19 +23,16 @@ void Gba::use_bios(std::vector<u8> bios) {
     if (bios.size() != bios_.size()) return;
     std::copy(bios.begin(), bios.end(), bios_.begin());
     real_bios_ = true;
-    recomp_bios_ok_ = -1;
 }
 
 void Gba::reset() {
     ewram_.fill(0);
     iwram_.fill(0);
-    iwram_touch_all();
     io_.fill(0);
     pal_.fill(0);
     vram_.fill(0);
     oam_.fill(0);
     if (!real_bios_) bios_install();
-    recomp_bios_ok_ = -1;
     dma_ = {};
     timer_ = {};
     keys_pressed_ = 0;
@@ -87,54 +82,21 @@ u32 Gba::cycles_until_event() const {
     return std::max<u32>(c, 1);
 }
 
-int Gba::step() {
-    if (halted_) {
-        u16 ie = io16(io_, 0x200), iflag = io16(io_, 0x202);
-        if (ie & iflag) {
-            halted_ = false;
-        } else {
-            tick(cycles_until_event());
-            return 0;
-        }
-    }
-    if (recomp_) {
-        // Take a pending interrupt as cpu_step() would, then run the handler's first instruction
-        // compiled if possible. (cpu_step() then sees the I flag set and does not enter it again.)
-        if (Recomp::irq(*this)) enter_irq();
-        if (Recomp::Block block = Recomp::find(*this, pc_, cpsr_ & 0x20)) {
-            const int n = block(*this);
-            recomp_sync();  // compiled code hands back with the peripherals caught up
-            if (n) {
-                recomp_stats_.compiled += u32(n);
-                return n;
+void Gba::run_frame() {
+    frame_done_ = false;
+    while (!frame_done_) {
+        if (halted_) {
+            u16 ie = io16(io_, 0x200), iflag = io16(io_, 0x202);
+            if (ie & iflag) {
+                halted_ = false;
+            } else {
+                tick(cycles_until_event());
+                continue;
             }
         }
-#if KNID_RECOMP_ONLY
-        // Interpreter-free build: there is nothing to fall back to.
-        std::fprintf(stderr,
-                     "knid: no recompiled code for %08X (%s); this build has no interpreter fallback.\n%s\n",
-                     pc_, (cpsr_ & 0x20) ? "Thumb" : "ARM", debug_state().c_str());
-        std::abort();
-#endif
+        cpu_step();
+        tick(std::max<u32>(cycles_, 1));
     }
-    cpu_step();
-    tick(std::max<u32>(cycles_, 1));
-    ++recomp_stats_.interpreted;
-    return 1;
-}
-
-bool Gba::set_recomp(bool on) {
-    recomp_ = on && Recomp::matches(rom_);
-    return recomp_;
-}
-
-void Gba::run_frame() {
-    start_frame();
-    while (!frame_done_) step();
-    finish_frame();
-}
-
-void Gba::finish_frame() {
     ++frame_count_;
     if (sram_dirty_ && ++sram_dirty_frames_ >= 60) flush_save();
 }
