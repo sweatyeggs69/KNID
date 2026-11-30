@@ -101,7 +101,9 @@ int Gba::step() {
         // compiled if possible. (cpu_step() then sees the I flag set and does not enter it again.)
         if (Recomp::irq(*this)) enter_irq();
         if (Recomp::Block block = Recomp::find(*this, pc_, cpsr_ & 0x20)) {
-            if (const int n = block(*this)) {
+            const int n = block(*this);
+            recomp_sync();  // compiled code hands back with the peripherals caught up
+            if (n) {
                 recomp_stats_.compiled += u32(n);
                 return n;
             }

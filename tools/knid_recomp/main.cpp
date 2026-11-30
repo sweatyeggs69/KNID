@@ -275,7 +275,7 @@ std::string thumb_body(u32 pc, u16 op, bool& native) {
         }
     }
     native = false;
-    return "g.exec_thumb(" + hex(op, 4) + ");";
+    return "g.recomp_sync(); g.exec_thumb(" + hex(op, 4) + ");";
 }
 
 // One ARM instruction at `pc`, mirroring Gba::exec_arm (same decode order) with the operands
@@ -335,7 +335,7 @@ std::string arm_body(u32 pc, u32 op, bool& native) {
     std::ostringstream o;
     auto generic = [&] {
         native = false;
-        return "g.exec_arm(" + hex(op) + ");";
+        return "g.recomp_sync(); g.exec_arm(" + hex(op) + ");";
     };
     auto inner = [&]() -> std::string {
         if ((op & 0x0FFFFFF0) == 0x012FFF10) {  // BX

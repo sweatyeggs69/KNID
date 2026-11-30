@@ -218,6 +218,7 @@ void Gba::write32(u32 a, u32 v) {
 // ---- IO registers --------------------------------------------------------------------------
 
 u16 Gba::io_read16(u32 a) {
+    recomp_sync();
     switch (a) {
         case 0x004: {
             u16 v = u16((io_[4] | (io_[5] << 8)) & 0xFF38);
@@ -252,6 +253,7 @@ u16 Gba::io_read16(u32 a) {
 }
 
 void Gba::io_write16(u32 a, u16 v) {
+    recomp_sync();
     u16 old = ld16(&io_[a]);
     switch (a) {
         case 0x004: st16(&io_[a], u16((old & 0x0007) | (v & 0xFF38))); return;
@@ -295,6 +297,7 @@ void Gba::io_write16(u32 a, u16 v) {
 }
 
 void Gba::io_write8(u32 a, u8 v) {
+    recomp_sync();
     if (a == 0x202 || a == 0x203) {
         io_[a] &= u8(~v);
         return;

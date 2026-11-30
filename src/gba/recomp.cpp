@@ -61,9 +61,20 @@ bool Recomp::matches(const std::vector<u8>& rom) {
     return rom_hash() != 0 && !entries().empty() && hash(rom) == rom_hash();
 }
 
+// Batched timing: the interpreter calls tick() after every instruction. Between two events (timer
+// overflow, HBlank, line end, sound sample: Gba::cycles_until_event) ticking only advances
+// counters that nothing can see except through IO registers, and every IO access catches up first
+// (Gba::recomp_sync). So cycles are summed and passed to tick() at the instruction that reaches
+// the next event, which is where the interpreter would process it too.
 bool Recomp::end(Gba& g, u32 next, u32 tflag) {
     if (!g.branched_) g.pc_ = next;
-    g.tick(std::max<u32>(g.cycles_, 1));
+    g.recomp_pending_ += std::max<u32>(g.cycles_, 1);
+    if (g.recomp_pending_ >= g.recomp_budget_) {
+        const u32 c = g.recomp_pending_;
+        g.recomp_pending_ = 0;
+        g.tick(c);
+        g.recomp_budget_ = g.cycles_until_event();
+    }
     return g.branched_ || g.frame_done_ || g.halted_ || g.recomp_single_ || (g.cpsr_ & cpu_ops::kFlagT) != tflag ||
            irq(g);
 }

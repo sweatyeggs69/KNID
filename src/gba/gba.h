@@ -269,6 +269,20 @@ private:
     RecompStats recomp_stats_;
     bool recomp_single_ = false;
     s8 recomp_bios_ok_ = -1;  // compiled BIOS-region code matches bios_ (-1: not checked yet)
+    // Batched timing in compiled code (recomp.h): cycles run but not yet passed to tick(), and how
+    // many more can run before the next timer/video/sound event (0 = recompute). Always 0 outside
+    // compiled code, so the interpreter is unaffected.
+    u32 recomp_pending_ = 0, recomp_budget_ = 0;
+    // Catches the peripherals up before anything that can see or change them (IO access, BIOS
+    // calls); the budget is recomputed afterwards since such an access can move the next event.
+    void recomp_sync() {
+        if (recomp_pending_) {
+            const u32 c = recomp_pending_;
+            recomp_pending_ = 0;
+            tick(c);
+        }
+        recomp_budget_ = 0;
+    }
     // Write counters for each 256-byte page of IWRAM, so compiled copies of code that runs from
     // IWRAM know when to check the bytes again (recomp.h). Only ever increase. Not machine state.
     std::array<u32, 0x80> iwram_gen_{};
