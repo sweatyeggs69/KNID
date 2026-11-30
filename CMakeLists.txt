@@ -116,6 +116,13 @@ set(KNID_RECOMP_ROM "${PROJECT_SOURCE_DIR}/Kirby - Nightmare in Dream Land.gba" 
 set(KNID_RECOMP_FRAMES 6000 CACHE STRING "Frames of scripted play used to find the code (KNID_RECOMP)")
 set(KNID_RECOMP_BIOS "${PROJECT_SOURCE_DIR}/gba_bios.bin" CACHE FILEPATH
     "Optional: the user's GBA BIOS, so its code is compiled too (KNID_RECOMP; skipped if missing)")
+option(KNID_RECOMP_ONLY "With KNID_RECOMP: no interpreter fallback while compiled code is on (stops with an error if code is missing)" OFF)
+if(KNID_RECOMP_ONLY)
+    if(NOT KNID_RECOMP)
+        message(FATAL_ERROR "KNID_RECOMP_ONLY needs KNID_RECOMP=ON")
+    endif()
+    target_compile_definitions(knid_gba_obj PRIVATE KNID_RECOMP_ONLY=1)
+endif()
 if(KNID_RECOMP)
     add_executable(knid_recomp tools/knid_recomp/main.cpp)
     target_link_libraries(knid_recomp PRIVATE knid_gba_interp knid_core)
@@ -145,6 +152,9 @@ else()
     add_library(knid_gba STATIC $<TARGET_OBJECTS:knid_gba_obj> src/gba/recomp_none.cpp)
 endif()
 target_include_directories(knid_gba PUBLIC src)
+if(KNID_RECOMP_ONLY)
+    target_compile_definitions(knid_gba PUBLIC KNID_RECOMP_ONLY=1)
+endif()
 
 # SDL3: use a system install if present (brew install sdl3, pacman -S sdl3, vcpkg), else fetch it.
 if(NOT KNID_VENDOR_SDL)
