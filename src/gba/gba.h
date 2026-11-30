@@ -122,6 +122,7 @@ public:
     std::span<const u8> iwram() const { return iwram_; }
     std::span<const u8> ewram() const { return ewram_; }
     std::span<const u8> sram() const { return sram_; }
+    std::span<const u8> bios() const { return bios_; }  // the user's BIOS, or the HLE stubs
     // Writable work RAM, for the cheats menu. Call between frames.
     std::span<u8> iwram_mut() { iwram_touch_all(); return iwram_; }
     std::span<u8> ewram_mut() { return ewram_; }
@@ -267,6 +268,7 @@ private:
     bool recomp_ = false;  // not machine state: never saved
     RecompStats recomp_stats_;
     bool recomp_single_ = false;
+    s8 recomp_bios_ok_ = -1;  // compiled BIOS-region code matches bios_ (-1: not checked yet)
     // Write counters for each 256-byte page of IWRAM, so compiled copies of code that runs from
     // IWRAM know when to check the bytes again (recomp.h). Only ever increase. Not machine state.
     std::array<u32, 0x80> iwram_gen_{};

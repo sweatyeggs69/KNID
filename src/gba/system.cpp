@@ -24,6 +24,7 @@ void Gba::use_bios(std::vector<u8> bios) {
     if (bios.size() != bios_.size()) return;
     std::copy(bios.begin(), bios.end(), bios_.begin());
     real_bios_ = true;
+    recomp_bios_ok_ = -1;
 }
 
 void Gba::reset() {
@@ -35,6 +36,7 @@ void Gba::reset() {
     vram_.fill(0);
     oam_.fill(0);
     if (!real_bios_) bios_install();
+    recomp_bios_ok_ = -1;
     dma_ = {};
     timer_ = {};
     keys_pressed_ = 0;
@@ -95,14 +97,13 @@ int Gba::step() {
         }
     }
     if (recomp_) {
-        // Interrupt entry stays with the interpreter (cpu_step), exactly as without compiled code.
-        const bool irq = (io_[0x208] & 1) && (io16(io_, 0x200) & io16(io_, 0x202)) && !(cpsr_ & 0x80);
-        if (!irq) {
-            if (Recomp::Block block = Recomp::find(pc_, cpsr_ & 0x20)) {
-                if (const int n = block(*this)) {
-                    recomp_stats_.compiled += u32(n);
-                    return n;
-                }
+        // Take a pending interrupt as cpu_step() would, then run the handler's first instruction
+        // compiled if possible. (cpu_step() then sees the I flag set and does not enter it again.)
+        if (Recomp::irq(*this)) enter_irq();
+        if (Recomp::Block block = Recomp::find(*this, pc_, cpsr_ & 0x20)) {
+            if (const int n = block(*this)) {
+                recomp_stats_.compiled += u32(n);
+                return n;
             }
         }
     }

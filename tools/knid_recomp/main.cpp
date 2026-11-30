@@ -13,18 +13,23 @@
 //
 // Code that runs from IWRAM (copied there by the game) is recorded the same way, with the bytes it
 // had when it ran; its blocks only run while IWRAM still holds those bytes (src/gba/recomp.h).
+// Addresses that ran different code at different times get one check per version seen.
 //
 // ARM and Thumb instructions are translated with their operands folded into the code. A few rare
 // forms (swi, msr/mrs, long multiplies, swp, some writes to pc) call the interpreter's execute
 // function for that one instruction, still inside the compiled block. The summary line reports
 // how much is translated.
+#include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <set>
+#include <span>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -74,7 +79,7 @@ struct Stats {
 std::string thumb_body(u32 pc, u16 op, bool& native) {
     native = true;
     std::ostringstream o;
-    auto R = [](u32 i) { return "g.r_[" + std::to_string(i) + "]"; };
+    auto R = [](u32 i) { return "R(" + std::to_string(i) + ")"; };
     const std::string kC = "cpu_ops::kFlagC";
     switch (op >> 13) {
         case 0: {
@@ -325,7 +330,7 @@ long trace_thumb(const std::vector<u8>& rom, std::vector<u8>& seen, const std::v
 
 std::string arm_body(u32 pc, u32 op, bool& native) {
     native = true;
-    auto R = [](u32 i) { return "g.r_[" + std::to_string(i) + "]"; };
+    auto R = [](u32 i) { return "R(" + std::to_string(i) + ")"; };
     const std::string kC = "cpu_ops::kFlagC";
     std::ostringstream o;
     auto generic = [&] {
@@ -487,7 +492,7 @@ std::string arm_body(u32 pc, u32 op, bool& native) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string rom_path, out_dir;
+    std::string rom_path, out_dir, bios_path;
     long frames = 6000;
     bool no_static = false;
     for (int i = 1; i < argc; ++i) {
@@ -497,8 +502,9 @@ int main(int argc, char** argv) {
         else if (a == "--out") out_dir = next();
         else if (a == "--frames") frames = std::atol(next().c_str());
         else if (a == "--no-static") no_static = true;
+        else if (a == "--bios") bios_path = next();
         else {
-            std::fprintf(stderr, "usage: knid_recomp --rom game.gba --out dir [--frames N] [--no-static]\n");
+            std::fprintf(stderr, "usage: knid_recomp --rom game.gba --out dir [--frames N] [--no-static] [--bios gba_bios.bin]\n");
             return 2;
         }
     }
@@ -517,11 +523,32 @@ int main(int argc, char** argv) {
     // address that ran different code at different times (or in both modes) is left out.
     constexpr u32 kIwramBase = 0x03000000, kIwramSize = 0x8000;
     std::vector<u8> seen_thumb(loaded.rom.data.size() / 2), seen_arm(loaded.rom.data.size() / 2);
-    struct RamSeen { u32 op = 0; u8 mode = 0; bool conflict = false; };  // mode: 1 ARM, 2 Thumb
+    struct RamSeen {
+        u32 op = 0;
+        u8 mode = 0;  // 1 ARM, 2 Thumb
+        bool conflict = false;
+        std::vector<std::pair<u8, u32>> variants;  // every (mode, opcode) seen, when it changed
+    };
     std::vector<RamSeen> ram(kIwramSize / 2);
-    if (have_rom) {
+    // BIOS images (0 = built-in HLE stubs, 1 = the user's BIOS), compiled whole further down.
+    std::array<std::vector<u8>, 2> bios_image;
+    std::vector<u8> user_bios;
+    if (!bios_path.empty()) {
+        std::ifstream bf(bios_path, std::ios::binary);
+        user_bios.assign(std::istreambuf_iterator<char>(bf), std::istreambuf_iterator<char>());
+        if (user_bios.size() != 0x4000) {
+            std::fprintf(stderr, "knid_recomp: %s is not a 16 KiB BIOS, compiling without it\n", bios_path.c_str());
+            user_bios.clear();
+        }
+    }
+    auto play = [&](int kind) {
         auto g = std::make_unique<Gba>(loaded.rom.data, fs::path{});  // >500 KB: never on the stack
+        if (kind == 1) {
+            g->use_bios(user_bios);
+            g->set_bios_boot(false);
+        }
         g->reset();
+        bios_image[size_t(kind)].assign(g->bios().begin(), g->bios().end());
         std::vector<knid::gba::s16> audio;
         for (long f = 0; f < frames; ++f) {
             g->set_keys(keys_for(f));
@@ -532,17 +559,25 @@ int main(int argc, char** argv) {
                 Gba::CpuRegs before = g->cpu_regs();
                 const bool thumb = before.cpsr & 0x20;
                 const u32 pc = before.pc;
+                auto op_at = [&](std::span<const u8> m, u32 o) {
+                    return thumb ? u32(m[o] | (m[o + 1] << 8))
+                                 : u32(m[o] | (m[o + 1] << 8) | (m[o + 2] << 16) | (u32(m[o + 3]) << 24));
+                };
                 if (pc - kRomBase < loaded.rom.data.size()) {
                     (thumb ? seen_thumb : seen_arm)[(pc - kRomBase) >> 1] = 1;
                 } else if (pc - kIwramBase < kIwramSize) {
-                    auto iw = g->iwram();
                     u32 o = pc - kIwramBase;
-                    u32 op = thumb ? u32(iw[o] | (iw[o + 1] << 8))
-                                   : u32(iw[o] | (iw[o + 1] << 8) | (iw[o + 2] << 16) | (u32(iw[o + 3]) << 24));
+                    u32 op = op_at(g->iwram(), o);
                     RamSeen& r = ram[o >> 1];
                     u8 mode = thumb ? 2 : 1;
                     if (r.mode == 0) { r.mode = mode; r.op = op; }
                     else if (r.mode != mode || r.op != op) r.conflict = true;
+                    if (r.conflict) {
+                        if (r.variants.empty()) r.variants.push_back({r.mode, r.op});
+                        if (std::find(r.variants.begin(), r.variants.end(), std::make_pair(mode, op)) == r.variants.end() &&
+                            r.variants.size() < 64)
+                            r.variants.push_back({mode, op});
+                    }
                 }
                 g->step();
             }
@@ -550,6 +585,10 @@ int main(int argc, char** argv) {
             audio.clear();
             g->take_audio(audio);
         }
+    };
+    if (have_rom) {
+        play(0);
+        if (!user_bios.empty()) play(1);
     }
     const std::vector<u8>& rom = loaded.rom.data;
     auto rd16 = [&](u32 a) { u32 o = a - kRomBase; return u16(rom[o] | (rom[o + 1] << 8)); };
@@ -558,14 +597,15 @@ int main(int argc, char** argv) {
     // ---- group into runs -----------------------------------------------------------------------
     struct Run {
         bool thumb = false, ram = false;
+        u8 bios = 0;  // 1 = HLE stubs, 2 = the user's BIOS
         std::vector<u32> pcs, ops;
     };
     std::vector<Run> runs;
-    auto add = [&](u32 pc, u32 op, bool thumb, bool in_ram) {
+    auto add = [&](u32 pc, u32 op, bool thumb, bool in_ram, u8 bios = 0) {
         u32 step = thumb ? 2 : 4;
-        if (runs.empty() || runs.back().thumb != thumb || runs.back().ram != in_ram || runs.back().pcs.back() + step != pc ||
-            runs.back().pcs.size() >= kMaxRun)
-            runs.push_back({thumb, in_ram, {}, {}});
+        if (runs.empty() || runs.back().thumb != thumb || runs.back().ram != in_ram || runs.back().bios != bios ||
+            runs.back().pcs.back() + step != pc || runs.back().pcs.size() >= kMaxRun)
+            runs.push_back({thumb, in_ram, bios, {}, {}});
         runs.back().pcs.push_back(pc);
         runs.back().ops.push_back(op);
     };
@@ -609,6 +649,30 @@ int main(int argc, char** argv) {
                 for (size_t i = 0; i < n; ++i) seeds.push_back(rd32(here + u32(4 * i)));
         }
         traced = trace_thumb(rom, seen_thumb, seeds);
+        // Then repeat with pointers into pages where code has now been found: function pointers
+        // (odd), and entries of tables of two or more even pointers close to the table (switch
+        // cases), until nothing new turns up.
+        for (int round = 0; round < 8; ++round) {
+            std::fill(code_page.begin(), code_page.end(), 0);
+            for (size_t i = 0; i < seen_thumb.size(); ++i)
+                if (seen_thumb[i]) code_page[(i * 2) >> 12] = 1;
+            std::vector<u32> more;
+            for (size_t o = 0; o + 4 <= rom.size(); o += 4) {
+                const u32 here = kRomBase + u32(o);
+                u32 w = rd32(here);
+                if ((w >> 24) != 0x08 || (w & 0x00FFFFFF) + 4 > rom.size() || !code_page[((w & ~1u) - kRomBase) >> 12]) continue;
+                if (w & 1) { more.push_back(w & ~1u); continue; }
+                auto near = [&](u32 v, u32 at) {
+                    return (v >> 24) == 0x08 && !(v & 1) && (v > at ? v - at : at - v) < 0x10000;
+                };
+                const bool prev = o >= 4 && near(rd32(here - 4), here - 4);
+                const bool next = o + 8 <= rom.size() && near(rd32(here + 4), here + 4);
+                if (near(w, here) && (prev || next)) more.push_back(w);
+            }
+            long added = trace_thumb(rom, seen_thumb, more);
+            traced += added;
+            if (added == 0) break;
+        }
     }
     for (size_t i = 0; i < seen_thumb.size(); ++i)
         if (seen_thumb[i]) add(kRomBase + u32(i) * 2, rd16(kRomBase + u32(i) * 2), true, false);
@@ -618,9 +682,19 @@ int main(int argc, char** argv) {
     for (int mode = 1; mode <= 2; ++mode)
         for (u32 i = 0; i < ram.size(); ++i) {
             if (ram[i].mode != mode) continue;
-            if (ram[i].conflict) { ++ram_conflicts; continue; }
+            if (ram[i].conflict) continue;  // compiled one instruction per version, below
             add(kIwramBase + i * 2, ram[i].op, mode == 2, true);
         }
+    // The BIOS is small and fixed, so all of it is compiled, as ARM and as Thumb (code that never
+    // runs costs only size; see trace_thumb).
+    long bios_insns = 0;
+    for (int kind = 0; kind < 2; ++kind) {
+        const std::vector<u8>& im = bios_image[size_t(kind)];
+        if (im.size() != 0x4000) continue;
+        for (u32 a = 0; a < 0x4000; a += 4, ++bios_insns)
+            add(a, u32(im[a] | (im[a + 1] << 8) | (im[a + 2] << 16) | (u32(im[a + 3]) << 24)), false, false, u8(kind + 1));
+        for (u32 a = 0; a < 0x4000; a += 2, ++bios_insns) add(a, u32(im[a] | (im[a + 1] << 8)), true, false, u8(kind + 1));
+    }
 
     // ---- write ---------------------------------------------------------------------------------
     Stats st;
@@ -630,13 +704,20 @@ int main(int argc, char** argv) {
     for (int s = 0; s < kShards; ++s) {
         shards.emplace_back(fs::path(out_dir) / ("recomp_" + std::to_string(s) + ".cpp"));
         shards.back() << "// Generated by knid_recomp from the user's ROM. Do not commit or distribute.\n"
-                         "#include \"gba/recomp.h\"\n\nnamespace knid::gba {\n\n";
+                         "#include \"gba/recomp.h\"\n\n"
+                         "// Shorthands for the per-instruction bookkeeping (see recomp.h).\n"
+                         "#define R(i) g.r_[i]\n"
+                         "#define BT(pc, op) begin_thumb(g, pc, op);\n"
+                         "#define BA(pc, op, m) begin_arm(g, pc, op, m);\n"
+                         "#define E(next, t) ++n; if (end(g, next, t)) return n;\n"
+                         "#define ER(next, t, i, s, l) ++n; if (end(g, next, t) || ram_changed(g, i, s, l)) return n;\n\n"
+                         "namespace knid::gba {\n\n";
     }
     for (size_t id = 0; id < runs.size(); ++id) {
         const Run& r = runs[id];
         std::ostream& o = shards[id % kShards];
         o << "template <> int Recomp::block<" << id << ">(Gba& g) {\n";
-        std::string still;  // extra stop condition for IWRAM blocks
+        std::string ram_args;  // IWRAM blocks: also stop when their code bytes may have changed
         if (r.ram) {
             const u32 idx = ram_blocks++;
             const u32 start = r.pcs.front(), len = r.pcs.back() + (r.thumb ? 2 : 4) - start;
@@ -644,7 +725,7 @@ int main(int argc, char** argv) {
             for (size_t i = 0; i < r.ops.size(); ++i)
                 for (int b = 0; b < (r.thumb ? 2 : 4); ++b) o << ((r.ops[i] >> (8 * b)) & 0xFF) << ",";
             o << "};\n    if (!ram_enter(g, " << idx << ", " << hex(start) << ", kCode, " << len << ")) return 0;\n";
-            still = " || ram_changed(g, " + std::to_string(idx) + ", " + hex(start) + ", " + std::to_string(len) + ")";
+            ram_args = ", " + std::to_string(idx) + ", " + hex(start) + ", " + std::to_string(len);
             ram_insns += long(r.pcs.size());
         }
         o << "    int n = 0;\n    switch (g.pc_) {\n";
@@ -657,41 +738,99 @@ int main(int argc, char** argv) {
                 std::string body = thumb_body(pc, op, native);
                 ++st.thumb;
                 if (native) ++st.thumb_native;
-                o << "begin_thumb(g, " << hex(pc) << ", " << hex(op, 4) << "); " << body << " ++n; if (end(g, "
-                  << hex(pc + 2) << ", 0x20)" << still << ") return n;";
+                o << "BT(" << hex(pc) << ", " << hex(op, 4) << ") ";
+                if (r.bios) {  // fetch16 from the BIOS latches the aligned word
+                    const std::vector<u8>& im = bios_image[r.bios - 1u];
+                    u32 w = pc & 0x3FFC;
+                    o << "bios_latch(g, " << hex(u32(im[w] | (im[w + 1] << 8) | (im[w + 2] << 16) | (u32(im[w + 3]) << 24)))
+                      << "); ";
+                }
+                o << body << (r.ram ? " ER(" : " E(") << hex(pc + 2)
+                  << ", 0x20" << ram_args << ")";
             } else {
                 u32 op = r.ops[i];
                 std::string body = arm_body(pc, op, native);
                 ++st.arm;
                 if (native) ++st.arm_native;
-                o << "begin_arm(g, " << hex(pc) << ", " << hex(op) << ", " << (r.ram ? 1 : 2) << "); " << body
-                  << " ++n; if (end(g, " << hex(pc + 4) << ", 0)" << still << ") return n;";
+                o << "BA(" << hex(pc) << ", " << hex(op) << ", " << ((r.ram || r.bios) ? 1 : 2) << ") ";
+                if (r.bios) o << "bios_latch(g, " << hex(op) << "); ";
+                o << body << (r.ram ? " ER(" : " E(")
+                  << hex(pc + 4) << ", 0" << ram_args << ")";
             }
             o << (i + 1 < r.pcs.size() ? " [[fallthrough]];\n" : "\n");
         }
         o << "    }\n    return n;\n}\n\n";
+    }
+    // IWRAM addresses that ran different code at different times: one block per address and mode
+    // that tries each version seen, one instruction at a time, each with its own byte check.
+    struct Multi { u32 pc; bool thumb; size_t id; };
+    std::vector<Multi> multis;
+    for (u32 i = 0; i < ram.size(); ++i) {
+        if (!ram[i].conflict) continue;
+        ++ram_conflicts;
+        for (int mode = 1; mode <= 2; ++mode) {
+            const bool thumb = mode == 2;
+            const u32 pc = kIwramBase + i * 2;
+            std::vector<u32> ops;
+            for (auto [m, op] : ram[i].variants)
+                if (m == mode) ops.push_back(op);
+            if (ops.empty()) continue;
+            const size_t id = runs.size() + multis.size();
+            multis.push_back({pc, thumb, id});
+            std::ostream& o = shards[id % kShards];
+            o << "template <> int Recomp::block<" << id << ">(Gba& g) {\n";
+            for (u32 op : ops) {
+                const u32 idx = ram_blocks++;
+                const int len = thumb ? 2 : 4;
+                bool native = false;
+                o << "    {\n        static constexpr u8 kCode[] = {";
+                for (int b = 0; b < len; ++b) o << ((op >> (8 * b)) & 0xFF) << ",";
+                o << "};\n        if (ram_enter(g, " << idx << ", " << hex(pc) << ", kCode, " << len << ")) { ";
+                if (thumb) {
+                    std::string body = thumb_body(pc, u16(op), native);
+                    o << "BT(" << hex(pc) << ", " << hex(op, 4) << ") " << body << " (void)end(g, " << hex(pc + 2) << ", 0x20);";
+                } else {
+                    std::string body = arm_body(pc, op, native);
+                    o << "BA(" << hex(pc) << ", " << hex(op) << ", 1) " << body << " (void)end(g, " << hex(pc + 4) << ", 0);";
+                }
+                o << " return 1; }\n    }\n";
+                ++ram_insns;
+            }
+            o << "    return 0;\n}\n\n";
+        }
     }
     for (auto& s : shards) s << "}  // namespace knid::gba\n";
 
     std::ofstream t(fs::path(out_dir) / "recomp_table.cpp");
     t << "// Generated by knid_recomp from the user's ROM. Do not commit or distribute.\n"
          "#include \"gba/recomp.h\"\n\nnamespace knid::gba {\n\n";
-    for (size_t id = 0; id < runs.size(); ++id) t << "template <> int Recomp::block<" << id << ">(Gba&);\n";
+    for (size_t id = 0; id < runs.size() + multis.size(); ++id) t << "template <> int Recomp::block<" << id << ">(Gba&);\n";
     t << "\nnamespace {\nconst Recomp::Entry kEntries[] = {\n";
     size_t entries = 0;
     for (size_t id = 0; id < runs.size(); ++id)
         for (u32 pc : runs[id].pcs) {
-            t << "    {" << hex(pc) << ", " << (runs[id].thumb ? "true" : "false") << ", &Recomp::block<" << id << ">},\n";
+            t << "    {" << hex(pc) << ", " << (runs[id].thumb ? "true" : "false") << ", &Recomp::block<" << id << ">, "
+              << int(runs[id].bios) << "},\n";
             ++entries;
         }
+    for (const Multi& m : multis) {
+        t << "    {" << hex(m.pc) << ", " << (m.thumb ? "true" : "false") << ", &Recomp::block<" << m.id << ">, 0},\n";
+        ++entries;
+    }
     if (entries == 0) t << "    {0, false, nullptr},\n";
     t << "};\n}  // namespace\n\n"
       << "std::span<const Recomp::Entry> Recomp::entries() { return {kEntries, " << entries << "}; }\n"
       << "u64 Recomp::rom_hash() { return " << (have_rom ? knid::gba::Recomp::hash(rom) : 0) << "ull; }\n"
-      << "u32 Recomp::ram_blocks() { return " << ram_blocks << "; }\n\n}  // namespace knid::gba\n";
+      << "u32 Recomp::ram_blocks() { return " << ram_blocks << "; }\n"
+      << "u64 Recomp::bios_hash(int kind) {\n    switch (kind) {\n"
+      << "        case 1: return " << (bios_image[0].empty() ? 0 : knid::gba::Recomp::hash(bios_image[0])) << "ull;\n"
+      << "        case 2: return " << (bios_image[1].empty() ? 0 : knid::gba::Recomp::hash(bios_image[1])) << "ull;\n"
+      << "        default: return 0;\n    }\n}\n\n}  // namespace knid::gba\n";
     std::printf("knid_recomp: Thumb code in ROM: %ld instructions ran during play, %ld more found by the static trace\n",
                 executed, traced);
-    std::printf("knid_recomp: %zu functions (%u from IWRAM, %ld instructions; %ld IWRAM addresses left out: code changed)\n"
+    std::printf("knid_recomp: BIOS region: %ld instructions (%s)\n", bios_insns,
+                user_bios.empty() ? "built-in BIOS only" : "built-in BIOS and the user's BIOS");
+    std::printf("knid_recomp: %zu functions (%u from IWRAM, %ld instructions; %ld IWRAM addresses with code that changed, compiled per version)\n"
                 "  Thumb: %ld instructions, %ld translated, %ld via the interpreter's execute\n"
                 "  ARM:   %ld instructions, %ld translated, %ld via the interpreter's execute\n",
                 runs.size(), ram_blocks, ram_insns, ram_conflicts, st.thumb, st.thumb_native, st.thumb - st.thumb_native,

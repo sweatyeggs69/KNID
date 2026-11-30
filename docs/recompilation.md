@@ -8,9 +8,11 @@ Path: hybrid first. Compiled code takes over block by block, the interpreter cov
 compiled yet, and every step is designed to shrink that share toward zero. That includes the hard
 parts: indirect jumps, code that runs from RAM, and BIOS calls.
 
-Status: step 4. Builds made with `-DKNID_RECOMP=ON` run over 99.9% of the game's instructions as
-code generated from the user's ROM (with the built-in BIOS; with the user's own BIOS, the BIOS code
-itself is still interpreted). Default builds use the interpreter in `src/gba/cpu.cpp` only. This page is the plan and the rules the work follows.
+Status: step 5. In builds made with `-DKNID_RECOMP=ON`, every instruction the game ran in testing
+ran as code generated from the user's ROM (and the user's BIOS, if `gba_bios.bin` is in the source
+folder): 0 interpreted instructions over 8,000 frames of scripted play, 6,000 frames of random
+input, with either BIOS, and from a saved state. The interpreter is still there as a fallback for
+anything not found. Default builds use the interpreter in `src/gba/cpu.cpp` only. This page is the plan and the rules the work follows.
 
 ## Trying it
 
@@ -24,8 +26,9 @@ build-recomp/knid
 The ROM is read from the source folder by default (`-DKNID_RECOMP_ROM=...` to change it). The
 build runs `knid_recomp`, which plays 6,000 frames of scripted input in the interpreter
 (`-DKNID_RECOMP_FRAMES`) and then traces the ROM statically to find the code, and writes the C++
-into `build-recomp/recomp/` (about 80 MB of C++; the build takes a minute or two and the app
-binary grows to about 65 MB). `knid_lockstep --random <seed>` plays random input instead of the
+into `build-recomp/recomp/` (about 70 MB of C++; the build takes about a minute on an M-series Mac
+and the app binary grows to about 50 MB). With `gba_bios.bin` in the source folder
+(`-DKNID_RECOMP_BIOS=...`) the user's BIOS is compiled too. `knid_lockstep --random <seed>` plays random input instead of the
 script, to check code the generator's own playthrough never reached. The app turns the
 compiled code on by itself when its ROM is the one the code was made from; `knid_lockstep` compares
 it with the interpreter and reports the share that ran compiled.
@@ -78,13 +81,14 @@ while IWRAM still holds exactly those bytes. The check is a byte compare at entr
 write has touched the block's 256-byte pages since the last check (per-page write counters, not
 part of the machine state). A write to those pages ends the block after that instruction, so code
 that changes is checked again before it runs; changed code goes to the interpreter. An address
-that ran different code at different times is left out for now.
+that ran different code at different times (a small routine the game writes near the stack) gets
+one compiled version per variant seen, each with its own byte check.
 
 **BIOS calls.** With the built-in BIOS (the default) every BIOS call is already native C++
-(`bios.cpp`), so compiled code calls it directly. With the user's own BIOS dump, the BIOS code is
-recompiled from the user's file the same way as the game (generated at build time, never shipped),
-so it too runs without the interpreter. The IRQ dispatcher in each mode becomes compiled code as
-well.
+(`bios.cpp`); its small interrupt stub is compiled. With the user's own BIOS dump, the whole 16 KiB
+image is compiled (as ARM and as Thumb) from the user's file at build time, never shipped. Each set
+of BIOS code is used only when the machine's BIOS image is exactly the one it was compiled from.
+Interrupt entry switches to the handler and runs it compiled, as `cpu_step()` would.
 
 **Coverage.** Two sources. The generator records what executes during scripted play (ROM and
 IWRAM). It then traces Thumb code statically from that code and from code pointers stored in the
@@ -142,9 +146,10 @@ user's machine from their own ROM; how releases do that is an open decision.
    With random input the generator never saw, lockstep stays identical and the interpreted share
    drops from 2.3% to under 0.01%; what is left is the BIOS (HLE interrupt stub) and a little IWRAM
    code that the game rewrites between uses.
-5. Smaller output (shared code for the per-instruction bookkeeping) and code that IWRAM holds at
-   different times. Indirect jumps without the dispatcher: direct calls between compiled functions where the target
-   is known, the entry-point lookup otherwise.
-6. BIOS: compiled IRQ dispatcher; the user's own BIOS recompiled at build time.
+5. Done: smaller output (out-of-line instruction epilogue: app ~67 MB -> ~50 MB), BIOS code and
+   interrupt entry compiled, IWRAM code that changes compiled per version, more switch cases
+   found. 0 instructions interpreted in all lockstep runs.
+6. Indirect jumps without the dispatcher (direct calls between compiled functions where the target is known, the entry-point lookup
+   otherwise).
 7. Batched timing inside blocks, with a measured speed-up.
 8. Interpreter-free build: the interpreter removed from the play path and kept only for tests.

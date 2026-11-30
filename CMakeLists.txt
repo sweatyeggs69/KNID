@@ -114,6 +114,8 @@ option(KNID_RECOMP "Build recompiled game code from the user's ROM (needs the RO
 set(KNID_RECOMP_ROM "${PROJECT_SOURCE_DIR}/Kirby - Nightmare in Dream Land.gba" CACHE FILEPATH
     "ROM to generate recompiled code from (KNID_RECOMP)")
 set(KNID_RECOMP_FRAMES 6000 CACHE STRING "Frames of scripted play used to find the code (KNID_RECOMP)")
+set(KNID_RECOMP_BIOS "${PROJECT_SOURCE_DIR}/gba_bios.bin" CACHE FILEPATH
+    "Optional: the user's GBA BIOS, so its code is compiled too (KNID_RECOMP; skipped if missing)")
 if(KNID_RECOMP)
     add_executable(knid_recomp tools/knid_recomp/main.cpp)
     target_link_libraries(knid_recomp PRIVATE knid_gba_interp knid_core)
@@ -122,10 +124,16 @@ if(KNID_RECOMP)
     foreach(i RANGE 7)
         list(APPEND KNID_RECOMP_SOURCES "${KNID_RECOMP_DIR}/recomp_${i}.cpp")
     endforeach()
+    set(KNID_RECOMP_ARGS --rom "${KNID_RECOMP_ROM}" --out "${KNID_RECOMP_DIR}" --frames ${KNID_RECOMP_FRAMES})
+    set(KNID_RECOMP_DEPS knid_recomp "${KNID_RECOMP_ROM}")
+    if(EXISTS "${KNID_RECOMP_BIOS}")
+        list(APPEND KNID_RECOMP_ARGS --bios "${KNID_RECOMP_BIOS}")
+        list(APPEND KNID_RECOMP_DEPS "${KNID_RECOMP_BIOS}")
+    endif()
     add_custom_command(
         OUTPUT ${KNID_RECOMP_SOURCES}
-        COMMAND knid_recomp --rom "${KNID_RECOMP_ROM}" --out "${KNID_RECOMP_DIR}" --frames ${KNID_RECOMP_FRAMES}
-        DEPENDS knid_recomp "${KNID_RECOMP_ROM}"
+        COMMAND knid_recomp ${KNID_RECOMP_ARGS}
+        DEPENDS ${KNID_RECOMP_DEPS}
         COMMENT "Generating recompiled code from the ROM"
         VERBATIM)
     add_library(knid_gba STATIC $<TARGET_OBJECTS:knid_gba_obj> ${KNID_RECOMP_SOURCES})
