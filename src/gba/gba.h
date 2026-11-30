@@ -1,6 +1,7 @@
 #pragma once
-// knid_gba: Game Boy Advance runtime used to run the game while the static recompiler is built.
-// ARM7TDMI interpreter, memory bus, PPU, APU, DMA, timers and a high-level emulation of the
+// knid_gba: Game Boy Advance runtime that runs the game. Today every instruction goes through the
+// ARM7TDMI interpreter in cpu.cpp; no game code is recompiled yet (see docs/recompilation.md).
+// Also here: memory bus, PPU, APU, DMA, timers and a high-level emulation of the
 // BIOS calls (no Nintendo BIOS is needed or shipped). No SDL dependency.
 
 #include <array>
@@ -66,6 +67,13 @@ public:
     void reset();
     // Runs until the start of the next VBlank, so framebuffer() holds a complete frame.
     void run_frame();
+    // Debug/test hook: one iteration of run_frame()'s loop (one instruction, or one idle tick
+    // while halted). Returns the number of instructions executed (0 or 1). run_frame() is exactly
+    // a loop over step(), so stepping reproduces it; used to find the first instruction at which
+    // two machines diverge (tools/knid_lockstep).
+    int step();
+    // True once step() has reached the start of VBlank (cleared by run_frame()).
+    bool frame_done() const { return frame_done_; }
     // 240x160 pixels, BGR555 (GBA native, bit 15 unused).
     const u16* framebuffer() const { return frame_.data(); }
     // Widescreen: extra columns per side to render (0 = off, the default). framebuffer() is
@@ -87,6 +95,8 @@ public:
     // state (widescreen margin/output, per-line scratch buffers) is not included.
     std::vector<u8> save_state() const;
     bool load_state(const std::vector<u8>& data, std::string* error = nullptr);
+    // Names the state field holding byte `offset` of save_state() data (for diagnostics).
+    static std::string state_field_at(size_t offset);
 
     u64 frame_count() const { return frame_count_; }
     // Read-only views of game memory (for achievements and tools).
@@ -97,6 +107,13 @@ public:
     std::span<u8> iwram_mut() { return iwram_; }
     std::span<u8> ewram_mut() { return ewram_; }
     std::string debug_state() const;
+    // CPU registers for lockstep comparison: r0-r15 (r15 = pipeline value), cpsr, next pc.
+    struct CpuRegs {
+        std::array<u32, 16> r;
+        u32 cpsr, pc;
+        bool operator==(const CpuRegs&) const = default;
+    };
+    CpuRegs cpu_regs() const { return {r_, cpsr_, pc_}; }
     // Logs unimplemented BIOS calls / unusual events to stderr when true.
     bool verbose = false;
 

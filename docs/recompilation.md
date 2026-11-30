@@ -1,0 +1,114 @@
+# Static recompilation
+
+Goal: a full static recompilation. Every instruction of the game runs as compiled native code, and
+the interpreter has no part in normal play. The interpreter stays in the source tree only as the
+reference that tests compare against.
+
+Path: hybrid first. Compiled code takes over block by block, the interpreter covers whatever is not
+compiled yet, and every step is designed to shrink that share toward zero. That includes the hard
+parts: indirect jumps, code that runs from RAM, and BIOS calls.
+
+Status: groundwork. Today every instruction of the game runs through the interpreter in
+`src/gba/cpu.cpp`. Nothing is recompiled yet. This page is the plan and the rules the work follows.
+
+## What is there today
+
+- `src/gba/` (about 3,000 lines) is a small GBA machine: ARM7TDMI interpreter, bus, PPU, APU, DMA,
+  timers, BIOS HLE (or the user's own BIOS). The interpreter advances the timers, sound and video
+  after every single instruction (`Gba::step()` in `system.cpp`), and checks for interrupts before
+  every instruction (`cpu_step()`).
+- `tools/knid_disasm` traces code statically from the reset vector. On the USA ROM it finds 509
+  functions and leaves 42 indirect jumps unresolved (jump tables, `_call_via_rN` calls through
+  function pointers). Its output goes to `generated/`, which is gitignored.
+- Code that runs from RAM: the game copies its IRQ handler (ARM, ROM `0x08000108`) to IWRAM
+  `0x03001030`, copies another block from ROM `0x080CFDE8` to IWRAM `0x030004B0` (code or data,
+  not yet known), and calls into IWRAM at `0x03001F40` from at least one place.
+- Speed is not a problem: the interpreter runs the game at about seven times real time on an
+  Apple Silicon Mac (headless). The aim is native code that is proven equal to the interpreter, not
+  a speed rescue.
+
+## Design
+
+**Compiled where proven, interpreter for the rest (for now).** A generator (`knid_recomp`, next PR) reads
+the user's ROM and writes C++ for the code blocks it can prove: straight-line ARM/Thumb runs from a
+known entry to the next branch, decoded from the raw ARMv4T encodings like `knid_disasm` does.
+Each compiled instruction calls the same semantic helpers the interpreter uses (ALU flags, shifts,
+bus reads and writes, wait states), so the two cannot drift apart in meaning.
+
+**Dispatch.** `Gba::step()` looks up the current `pc` and ARM/Thumb mode in the table of compiled
+blocks. If there is one, it runs; if not, the interpreter runs one instruction as today. Anything
+not proven yet simply has no compiled block and stays interpreted until a later step covers it.
+
+**Indirect jumps.** Jump tables are resolved by reading the table bounds the code checks before the
+jump. Calls through function pointers (`_call_via_rN`, `bx rN`) jump to a runtime lookup in the
+table of all compiled entry points, which is what static recompilers normally do. Every target the
+game can reach must be in that table, so the static trace is completed from recorded coverage (see
+below) and from the pointer tables in the ROM. A target missing from the table is a bug that the
+interpreter-free build reports, not a silent fallback.
+
+**Exact timing first.** In the first version a compiled block does exactly what the interpreter
+does between instructions: account the same cycles, advance the timers, sound and video, and leave
+the block as soon as an interrupt is pending or the frame has ended. That makes the compiled path
+bit-for-bit identical to the interpreter. A later step batches the peripheral updates inside a
+block when the block provably finishes before the next timer, video or sound event and touches no
+IO register; that is where the speed comes from.
+
+**RAM code.** Blocks in IWRAM are compiled from the ROM bytes they are copied from, and run only
+while the RAM still holds exactly those bytes (checked against a hash on entry). All the code the
+game copies to RAM comes from known places in the ROM, so all of it can be compiled this way; the
+interpreter is only the safety net while that list is being completed.
+
+**BIOS calls.** With the built-in BIOS (the default) every BIOS call is already native C++
+(`bios.cpp`), so compiled code calls it directly. With the user's own BIOS dump, the BIOS code is
+recompiled from the user's file the same way as the game (generated at build time, never shipped),
+so it too runs without the interpreter. The IRQ dispatcher in each mode becomes compiled code as
+well.
+
+**Coverage.** Static tracing misses code reached through function pointers. The interpreter can
+record which block entries actually execute during play; that list (derived from the ROM, so kept
+in `generated/`) feeds the generator alongside the static trace. The lockstep tool reports the
+share of instructions still interpreted, which is the progress measure: it must reach zero.
+
+**Test mode.** `knid_lockstep` runs a reference interpreter and a candidate machine side by side on
+the same ROM and input, compares their full save state every frame, and on the first difference
+replays that frame instruction by instruction to name the first instruction and state field that
+differ. Today both machines are interpreters, so it checks determinism; once compiled blocks exist,
+the candidate uses them.
+
+```
+knid_lockstep --rom "Kirby - Nightmare in Dream Land.gba" [--bios gba_bios.bin] [--state file] [--frames N]
+```
+
+## What must not change
+
+- **Save states.** The state format is frozen: `tests/state_format_test.cpp` fails if its version,
+  layout fingerprint or size changes. Compiled code only stops at instruction boundaries, where the
+  interpreter's state is complete, so it adds nothing to a state. States saved with or without
+  compiled code are the same bytes and load in either build. Rewind uses the same states.
+- **Battery saves.** SRAM handling (`bus.cpp`, `flush_save()`) is not touched. Compiled stores go
+  through the same bus functions, so SRAM writes are the same.
+- **BIOS.** Both BIOS modes (built-in, or the user's own dump) keep working, and so does loading a
+  state saved under one mode in the other. Until the BIOS step lands, code below `0x4000` is
+  interpreted and a SWI ends a compiled block; after it, the BIOS runs compiled but behaves the same.
+- **Video, sound, widescreen, cheats, achievements.** These read or write memory between frames or
+  live in the PPU/APU, none of which the compiled path replaces.
+
+## ROM-derived output
+
+Generated C++ is derived from the ROM, so it is never committed. It is generated from the user's
+own ROM at build time into the build folder. Release builds stay interpreter-only while the work is
+in progress. Shipping a build with no interpreter means the compiled code has to be produced on the
+user's machine from their own ROM; how releases do that is an open decision.
+
+## Steps
+
+1. Groundwork (this PR): `Gba::step()`, lockstep tool, frozen state format test, corrected comments.
+2. `knid_recomp` generator for ROM Thumb/ARM blocks with exact per-instruction timing, behind a
+   `KNID_RECOMP` build option (off by default); lockstep must stay identical.
+3. Execution coverage recording and the interpreted-share report, to reach code the static trace
+   misses.
+4. Indirect jumps: jump tables and the runtime entry-point lookup.
+5. RAM-resident blocks with the hash guard.
+6. BIOS: compiled IRQ dispatcher; the user's own BIOS recompiled at build time.
+7. Batched timing inside blocks, with a measured speed-up.
+8. Interpreter-free build: the interpreter removed from the play path and kept only for tests.
