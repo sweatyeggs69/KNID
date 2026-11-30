@@ -8,7 +8,7 @@ Path: hybrid first. Compiled code takes over block by block, the interpreter cov
 compiled yet, and every step is designed to shrink that share toward zero. That includes the hard
 parts: indirect jumps, code that runs from RAM, and BIOS calls.
 
-Status: step 5. In builds made with `-DKNID_RECOMP=ON`, every instruction the game ran in testing
+Status: step 6. In builds made with `-DKNID_RECOMP=ON`, every instruction the game ran in testing
 ran as code generated from the user's ROM (and the user's BIOS, if `gba_bios.bin` is in the source
 folder): 0 interpreted instructions over 8,000 frames of scripted play, 6,000 frames of random
 input, with either BIOS, and from a saved state. The interpreter is still there as a fallback for
@@ -68,12 +68,14 @@ game can reach must be in that table, so the static trace is completed from reco
 below) and from the pointer tables in the ROM. A target missing from the table is a bug that the
 interpreter-free build reports, not a silent fallback.
 
-**Exact timing first.** In the first version a compiled block does exactly what the interpreter
-does between instructions: account the same cycles, advance the timers, sound and video, and leave
-the block as soon as an interrupt is pending or the frame has ended. That makes the compiled path
-bit-for-bit identical to the interpreter. A later step batches the peripheral updates inside a
-block when the block provably finishes before the next timer, video or sound event and touches no
-IO register; that is where the speed comes from.
+**Exact timing, batched.** Compiled code accounts the same cycles as the interpreter and leaves
+the block as soon as an interrupt is pending or the frame has ended, so it is bit-for-bit identical
+to the interpreter. The interpreter advances timers, sound and video after every instruction;
+compiled code sums the cycles and advances them at the instruction that reaches the next timer,
+video or sound event (`Gba::cycles_until_event`), which is where the interpreter processes that
+event too. Between events, advancing only moves counters that the game can see solely through IO
+registers, so every IO access and every BIOS call first catches the peripherals up
+(`Gba::recomp_sync`) and the next event is recomputed after it.
 
 **RAM code.** The game copies its sound mixer and other hot code into IWRAM; most of its running
 time is there. Blocks in IWRAM are compiled from the bytes recorded when they ran, and run only
@@ -151,5 +153,6 @@ user's machine from their own ROM; how releases do that is an open decision.
    found. 0 instructions interpreted in all lockstep runs.
 6. Indirect jumps without the dispatcher (direct calls between compiled functions where the target is known, the entry-point lookup
    otherwise).
-7. Batched timing inside blocks, with a measured speed-up.
+7. Done: batched timing. Headless 3,000 frames: 571 fps (interpreter build 425 fps); the CPU is no
+   longer the main cost, video rendering is. Lockstep identical in every run, 0 interpreted.
 8. Interpreter-free build: the interpreter removed from the play path and kept only for tests.
