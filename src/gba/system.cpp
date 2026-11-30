@@ -29,6 +29,7 @@ void Gba::use_bios(std::vector<u8> bios) {
 void Gba::reset() {
     ewram_.fill(0);
     iwram_.fill(0);
+    iwram_touch_all();
     io_.fill(0);
     pal_.fill(0);
     vram_.fill(0);
@@ -98,9 +99,10 @@ int Gba::step() {
         const bool irq = (io_[0x208] & 1) && (io16(io_, 0x200) & io16(io_, 0x202)) && !(cpsr_ & 0x80);
         if (!irq) {
             if (Recomp::Block block = Recomp::find(pc_, cpsr_ & 0x20)) {
-                const int n = block(*this);
-                recomp_stats_.compiled += u32(n);
-                return n;
+                if (const int n = block(*this)) {
+                    recomp_stats_.compiled += u32(n);
+                    return n;
+                }
             }
         }
     }

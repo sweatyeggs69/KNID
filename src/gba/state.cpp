@@ -165,6 +165,7 @@ bool Gba::load_state(const std::vector<u8>& data, std::string* error) {
     sram_dirty_ = false;  // the save file is updated the next time the game writes SRAM
     sram_dirty_frames_ = 0;
     wide_level_ = {};
+    iwram_touch_all();  // compiled IWRAM code checks its bytes again
     return true;
 }
 

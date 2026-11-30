@@ -8,9 +8,9 @@ Path: hybrid first. Compiled code takes over block by block, the interpreter cov
 compiled yet, and every step is designed to shrink that share toward zero. That includes the hard
 parts: indirect jumps, code that runs from RAM, and BIOS calls.
 
-Status: step 2. Builds made with `-DKNID_RECOMP=ON` run about 85% of the game's instructions as
-code generated from the user's ROM; everything else, and all default builds, use the interpreter in
-`src/gba/cpu.cpp`. This page is the plan and the rules the work follows.
+Status: step 3. Builds made with `-DKNID_RECOMP=ON` run over 99.9% of the game's instructions as
+code generated from the user's ROM (with the built-in BIOS; with the user's own BIOS, the BIOS code
+itself is still interpreted). Default builds use the interpreter in `src/gba/cpu.cpp` only. This page is the plan and the rules the work follows.
 
 ## Trying it
 
@@ -69,10 +69,13 @@ bit-for-bit identical to the interpreter. A later step batches the peripheral up
 block when the block provably finishes before the next timer, video or sound event and touches no
 IO register; that is where the speed comes from.
 
-**RAM code.** Blocks in IWRAM are compiled from the ROM bytes they are copied from, and run only
-while the RAM still holds exactly those bytes (checked against a hash on entry). All the code the
-game copies to RAM comes from known places in the ROM, so all of it can be compiled this way; the
-interpreter is only the safety net while that list is being completed.
+**RAM code.** The game copies its sound mixer and other hot code into IWRAM; most of its running
+time is there. Blocks in IWRAM are compiled from the bytes recorded when they ran, and run only
+while IWRAM still holds exactly those bytes. The check is a byte compare at entry, skipped while no
+write has touched the block's 256-byte pages since the last check (per-page write counters, not
+part of the machine state). A write to those pages ends the block after that instruction, so code
+that changes is checked again before it runs; changed code goes to the interpreter. An address
+that ran different code at different times is left out for now.
 
 **BIOS calls.** With the built-in BIOS (the default) every BIOS call is already native C++
 (`bios.cpp`), so compiled code calls it directly. With the user's own BIOS dump, the BIOS code is
@@ -124,10 +127,14 @@ user's machine from their own ROM; how releases do that is an open decision.
    recording what runs during scripted play. Thumb is translated (push/pop, ldmia/stmia and swi
    still call the interpreter's execute for that one instruction); ARM calls it for every
    instruction. Lockstep is identical over 8,000 frames (built-in BIOS) and 3,000 (real BIOS).
-3. Translate the remaining Thumb forms and ARM; widen coverage (static trace plus more play
-   scripts) so the code found does not depend on one input script.
-4. Indirect jumps: jump tables and the runtime entry-point lookup.
-5. RAM-resident blocks with the hash guard.
+3. Done: ARM translated, plus Thumb push/pop and ldmia/stmia; IWRAM code compiled with the byte
+   check. Only rare forms (swi, msr/mrs, long multiplies, swp, some writes to pc) still call the
+   interpreter's execute, inside compiled blocks. Lockstep identical over 8,000 frames (built-in
+   BIOS, 99.99% compiled) and 4,000 frames (real BIOS, 96.7%; the rest is BIOS code).
+4. Coverage that does not depend on one input script: static trace from the ROM (jump tables,
+   pointer tables) plus more play scripts, and code that IWRAM holds at different times.
+5. Indirect jumps without the dispatcher: direct calls between compiled functions where the target
+   is known, the entry-point lookup otherwise.
 6. BIOS: compiled IRQ dispatcher; the user's own BIOS recompiled at build time.
 7. Batched timing inside blocks, with a measured speed-up.
 8. Interpreter-free build: the interpreter removed from the play path and kept only for tests.

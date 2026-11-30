@@ -123,7 +123,7 @@ public:
     std::span<const u8> ewram() const { return ewram_; }
     std::span<const u8> sram() const { return sram_; }
     // Writable work RAM, for the cheats menu. Call between frames.
-    std::span<u8> iwram_mut() { return iwram_; }
+    std::span<u8> iwram_mut() { iwram_touch_all(); return iwram_; }
     std::span<u8> ewram_mut() { return ewram_; }
     std::string debug_state() const;
     // CPU registers for lockstep comparison: r0-r15 (r15 = pipeline value), cpsr, next pc.
@@ -267,6 +267,13 @@ private:
     bool recomp_ = false;  // not machine state: never saved
     RecompStats recomp_stats_;
     bool recomp_single_ = false;
+    // Write counters for each 256-byte page of IWRAM, so compiled copies of code that runs from
+    // IWRAM know when to check the bytes again (recomp.h). Only ever increase. Not machine state.
+    std::array<u32, 0x80> iwram_gen_{};
+    void iwram_touch(u32 a) { ++iwram_gen_[(a & 0x7FFF) >> 8]; }
+    void iwram_touch_all() { for (u32& g : iwram_gen_) ++g; }
+    std::vector<u64> ram_snap_;  // per compiled IWRAM block: page counters when last verified
+    std::vector<u8> ram_ok_;     // per compiled IWRAM block: the bytes matched at that point
     u32 last_fetch_ = 0;
     std::array<u32, 16> wait_n_{}, wait_s_{};  // per region (addr >> 24): 16-bit access cycles
 

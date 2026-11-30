@@ -4,15 +4,18 @@
 // never be committed or published.
 //
 // Which addresses are code: the tool runs the game in the interpreter with a scripted input and
-// records every ROM instruction that executes (in ARM or Thumb). Only those addresses are
+// records every instruction that executes in ROM or IWRAM (in ARM or Thumb). Only those addresses are
 // compiled; anything else stays with the interpreter. Recorded code is grouped into runs of
 // consecutive instructions, and each run becomes one function that can be entered at any of its
 // instructions (see src/gba/recomp.h for what each compiled instruction does).
 //
-// Thumb instructions are translated with their operands folded into the code. A few rarer forms
-// (push/pop, ldmia/stmia, swi) and, for now, all ARM instructions call the interpreter's own
-// execute function for that one instruction, still inside the compiled block. The summary line
-// reports how much is translated.
+// Code that runs from IWRAM (copied there by the game) is recorded the same way, with the bytes it
+// had when it ran; its blocks only run while IWRAM still holds those bytes (src/gba/recomp.h).
+//
+// ARM and Thumb instructions are translated with their operands folded into the code. A few rare
+// forms (swi, msr/mrs, long multiplies, swp, some writes to pc) call the interpreter's execute
+// function for that one instruction, still inside the compiled block. The summary line reports
+// how much is translated.
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -61,7 +64,7 @@ std::string hex(u32 v, int digits = 8) {
 }
 
 struct Stats {
-    long thumb = 0, thumb_native = 0, arm = 0;
+    long thumb = 0, thumb_native = 0, arm = 0, arm_native = 0;
 };
 
 // One Thumb instruction at `pc`, mirroring Gba::exec_thumb with the operands folded in. Returns
@@ -202,11 +205,49 @@ std::string thumb_body(u32 pc, u16 op, bool& native) {
                 o << R(13) << " = " << R(13) << ((op & 0x80) ? " - " : " + ") << imm << "u;";
                 return o.str();
             }
-            if ((op & 0x0600) == 0x0400) break;  // push/pop: interpreter
+            if ((op & 0x0600) == 0x0400) {  // push/pop
+                bool pop = op & 0x800, extra = op & 0x100;
+                u32 list = op & 0xFF, n = u32(__builtin_popcount(list)) + (extra ? 1 : 0);
+                o << "{ g.cycles_ += " << n << "; ";
+                if (!pop) {
+                    o << "u32 addr = " << R(13) << " - " << n * 4 << "u; " << R(13) << " = addr; ";
+                    for (u32 i = 0; i < 8; ++i)
+                        if (list & (1u << i)) o << "g.write32(addr, " << R(i) << "); addr += 4; ";
+                    if (extra) o << "g.write32(addr, " << R(14) << "); ";
+                    o << "(void)addr; }";
+                } else {
+                    o << "u32 addr = " << R(13) << "; ";
+                    for (u32 i = 0; i < 8; ++i)
+                        if (list & (1u << i)) o << R(i) << " = g.read32(addr); addr += 4; ";
+                    if (extra) o << "u32 v = g.read32(addr); addr += 4; " << R(13) << " = addr; g.set_pc(v); }";
+                    else o << R(13) << " = addr; }";
+                }
+                return o.str();
+            }
             return "";  // BKPT and other non-v4T encodings do nothing (as in the interpreter)
         }
         case 6: {
-            if (!(op & 0x1000)) break;  // ldmia/stmia: interpreter
+            if (!(op & 0x1000)) {  // ldmia/stmia
+                u32 rb = (op >> 8) & 7, list = op & 0xFF;
+                if (list == 0) break;  // ARM7 quirk: interpreter
+                u32 cnt = u32(__builtin_popcount(list));
+                o << "{ u32 addr = " << R(rb) << "; u32 end = addr + " << cnt * 4 << "u; g.cycles_ += " << cnt << "; ";
+                if (op & 0x800) {
+                    for (u32 i = 0; i < 8; ++i)
+                        if (list & (1u << i)) o << R(i) << " = g.read32(addr & ~3u); addr += 4; ";
+                    if (!(list & (1u << rb))) o << R(rb) << " = end; ";
+                } else {
+                    bool first = true;
+                    for (u32 i = 0; i < 8; ++i) {
+                        if (!(list & (1u << i))) continue;
+                        o << "g.write32(addr & ~3u, " << ((i == rb && !first) ? std::string("end") : R(i)) << "); addr += 4; ";
+                        first = false;
+                    }
+                    o << R(rb) << " = end; ";
+                }
+                o << "(void)addr; (void)end; }";
+                return o.str();
+            }
             u32 cond = (op >> 8) & 15;
             if (cond == 15) break;  // swi: interpreter (HLE or the user's BIOS)
             if (cond == 14) return "";
@@ -230,10 +271,167 @@ std::string thumb_body(u32 pc, u16 op, bool& native) {
     return "g.exec_thumb(" + hex(op, 4) + ");";
 }
 
-std::string arm_body(u32 op) {
+// One ARM instruction at `pc`, mirroring Gba::exec_arm (same decode order) with the operands
+// folded in. Rarer forms call the interpreter's execute for that one instruction.
+std::string arm_body(u32 pc, u32 op, bool& native) {
+    native = true;
+    auto R = [](u32 i) { return "g.r_[" + std::to_string(i) + "]"; };
+    const std::string kC = "cpu_ops::kFlagC";
+    std::ostringstream o;
+    auto generic = [&] {
+        native = false;
+        return "g.exec_arm(" + hex(op) + ");";
+    };
+    auto inner = [&]() -> std::string {
+        if ((op & 0x0FFFFFF0) == 0x012FFF10) {  // BX
+            o << "{ u32 v = " << R(op & 15) << "; if (v & 1) g.cpsr_ |= cpu_ops::kFlagT; else g.cpsr_ &= ~cpu_ops::kFlagT; g.set_pc(v); }";
+            return o.str();
+        }
+        if ((op & 0x0E000000) == 0x0A000000) {  // B, BL
+            s32 off = s32(op << 8) >> 6;
+            if (op & (1u << 24)) o << R(14) << " = " << hex(pc + 4) << "; ";
+            o << "g.set_pc(" << hex(pc + 8 + u32(off)) << ");";
+            return o.str();
+        }
+        if ((op & 0x0F000000) == 0x0F000000) return generic();  // SWI
+        if ((op & 0x0FC000F0) == 0x00000090) {  // MUL, MLA
+            u32 rd = (op >> 16) & 15, rn = (op >> 12) & 15, rs = (op >> 8) & 15, rm = op & 15;
+            o << "{ u32 res = " << R(rm) << " * " << R(rs) << "; ";
+            if (op & (1u << 21)) o << "res += " << R(rn) << "; ";
+            o << R(rd) << " = res; ";
+            if (op & (1u << 20)) o << "g.set_nz(res); ";
+            o << "g.cycles_ += 2; }";
+            return o.str();
+        }
+        if ((op & 0x0F8000F0) == 0x00800090) return generic();  // long multiplies
+        if ((op & 0x0FB00FF0) == 0x01000090) return generic();  // SWP
+        if ((op & 0x0E000090) == 0x00000090 && (op & 0x60)) {  // halfword / signed transfers
+            bool pre = op & (1u << 24), up = op & (1u << 23), imm = op & (1u << 22);
+            bool wb = op & (1u << 21), load = op & (1u << 20);
+            u32 rn = (op >> 16) & 15, rd = (op >> 12) & 15, sh = (op >> 5) & 3;
+            if (rd == 15 || rn == 15) return generic();
+            std::string off = imm ? std::to_string(((op >> 4) & 0xF0) | (op & 0xF)) + "u" : R(op & 15);
+            o << "{ u32 base = " << R(rn) << "; u32 moved = base " << (up ? "+ " : "- ") << off << "; u32 addr = "
+              << (pre ? "moved" : "base") << "; (void)moved; ";
+            if (load) {
+                o << "u32 v = "
+                  << (sh == 1 ? "g.load16_rot(addr)" : sh == 2 ? "u32(s32(s8(g.read8(addr))))" : "g.load16_signed(addr)")
+                  << "; ";
+                if (!pre || wb) o << R(rn) << " = moved; ";
+                o << R(rd) << " = v; g.cycles_ += 1; }";
+            } else {
+                if (sh == 1) o << "g.write16(addr & ~1u, u16(" << R(rd) << ")); ";
+                if (!pre || wb) o << R(rn) << " = moved; ";
+                o << "}";
+            }
+            return o.str();
+        }
+        if ((op & 0x0FBF0FFF) == 0x010F0000) return generic();  // MRS
+        if ((op & 0x0DB0F000) == 0x0120F000) return generic();  // MSR
+        if ((op & 0x0C000000) == 0) {  // data processing
+            u32 opc = (op >> 21) & 15;
+            bool s = op & (1u << 20);
+            u32 rn = (op >> 16) & 15, rd = (op >> 12) & 15;
+            bool regshift = !(op & (1u << 25)) && (op & 0x10);
+            if (regshift || rd == 15) return generic();
+            o << "{ [[maybe_unused]] u32 carry = (g.cpsr_ >> 29) & 1; [[maybe_unused]] u32 sc = carry; u32 op2; ";
+            if (op & (1u << 25)) {
+                u32 rot = ((op >> 8) & 15) * 2;
+                u32 v = rot ? ((op & 0xFF) >> rot) | ((op & 0xFF) << (32 - rot)) : (op & 0xFF);
+                o << "op2 = " << hex(v) << "; ";
+                if (rot) o << "sc = " << (v >> 31) << "; ";
+            } else {
+                o << "op2 = cpu_ops::shift_imm(" << R(op & 15) << ", " << ((op >> 5) & 3) << ", " << ((op >> 7) & 31) << ", sc); ";
+            }
+            o << "[[maybe_unused]] u32 a = " << R(rn) << "; ";
+            const char* f = s ? "true" : "false";
+            std::string res;
+            bool write = true, logical = false;
+            switch (opc) {
+                case 0x0: res = "a & op2"; logical = true; break;
+                case 0x1: res = "a ^ op2"; logical = true; break;
+                case 0x2: res = std::string("g.alu_sub(a, op2, 1, ") + f + ")"; break;
+                case 0x3: res = std::string("g.alu_sub(op2, a, 1, ") + f + ")"; break;
+                case 0x4: res = std::string("g.alu_add(a, op2, 0, ") + f + ")"; break;
+                case 0x5: res = std::string("g.alu_add(a, op2, carry, ") + f + ")"; break;
+                case 0x6: res = std::string("g.alu_sub(a, op2, carry, ") + f + ")"; break;
+                case 0x7: res = std::string("g.alu_sub(op2, a, carry, ") + f + ")"; break;
+                case 0x8: res = "a & op2"; logical = true; write = false; break;
+                case 0x9: res = "a ^ op2"; logical = true; write = false; break;
+                case 0xA: res = std::string("g.alu_sub(a, op2, 1, ") + f + ")"; write = false; break;
+                case 0xB: res = std::string("g.alu_add(a, op2, 0, ") + f + ")"; write = false; break;
+                case 0xC: res = "a | op2"; logical = true; break;
+                case 0xD: res = "op2"; logical = true; break;
+                case 0xE: res = "a & ~op2"; logical = true; break;
+                case 0xF: res = "~op2"; logical = true; break;
+            }
+            o << "u32 res = " << res << "; ";
+            if (logical && s) o << "g.set_nz(res); g.cpsr_ = (g.cpsr_ & ~" << kC << ") | (sc ? " << kC << " : 0); ";
+            if (write) o << R(rd) << " = res; ";
+            else o << "(void)res; ";
+            o << "}";
+            return o.str();
+        }
+        if ((op & 0x0C000000) == 0x04000000) {  // single data transfer
+            if ((op & 0x02000010) == 0x02000010) return "";  // undefined: nothing, as in the interpreter
+            bool pre = op & (1u << 24), up = op & (1u << 23), byte = op & (1u << 22);
+            bool wb = op & (1u << 21), load = op & (1u << 20);
+            u32 rn = (op >> 16) & 15, rd = (op >> 12) & 15;
+            if (rd == 15) return generic();
+            o << "{ ";
+            if (op & (1u << 25))
+                o << "u32 c = (g.cpsr_ >> 29) & 1; u32 off = cpu_ops::shift_imm(" << R(op & 15) << ", " << ((op >> 5) & 3)
+                  << ", " << ((op >> 7) & 31) << ", c); ";
+            else
+                o << "u32 off = " << (op & 0xFFF) << "u; ";
+            o << "u32 base = " << R(rn) << "; u32 moved = " << (up ? "base + off" : "base - off") << "; u32 addr = "
+              << (pre ? "moved" : "base") << "; (void)moved; ";
+            if (load) {
+                o << "u32 v = " << (byte ? "g.read8(addr)" : "g.load32_rot(addr)") << "; ";
+                if (!pre || wb) o << R(rn) << " = moved; ";
+                o << R(rd) << " = v; g.cycles_ += 1; }";
+            } else {
+                o << "u32 v = " << R(rd) << "; ";
+                o << (byte ? "g.write8(addr, u8(v)); " : "g.write32(addr & ~3u, v); ");
+                if (!pre || wb) o << R(rn) << " = moved; ";
+                o << "}";
+            }
+            return o.str();
+        }
+        if ((op & 0x0E000000) == 0x08000000) {  // block transfer
+            bool pre = op & (1u << 24), up = op & (1u << 23), s = op & (1u << 22);
+            bool wb = op & (1u << 21), load = op & (1u << 20);
+            u32 rn = (op >> 16) & 15, list = op & 0xFFFF;
+            if (s || list == 0 || (list & 0x8000) || rn == 15) return generic();
+            u32 bytes = u32(__builtin_popcount(list)) * 4;
+            o << "{ u32 base = " << R(rn) << "; u32 addr = ";
+            if (up) o << (pre ? "base + 4" : "base");
+            else o << "base - " << bytes << "u" << (pre ? "" : " + 4");
+            o << "; u32 new_base = base " << (up ? "+ " : "- ") << bytes << "u; (void)new_base; g.cycles_ += "
+              << __builtin_popcount(list) << "; ";
+            if (load) {
+                if (wb) o << R(rn) << " = new_base; ";
+                for (u32 i = 0; i < 16; ++i)
+                    if (list & (1u << i)) o << R(i) << " = g.read32(addr & ~3u); addr += 4; ";
+            } else {
+                bool first = true;
+                for (u32 i = 0; i < 16; ++i) {
+                    if (!(list & (1u << i))) continue;
+                    std::string v = (i == rn && wb) ? (first ? "base" : "new_base") : R(i);
+                    o << "g.write32(addr & ~3u, " << v << "); addr += 4; ";
+                    first = false;
+                }
+                if (wb) o << R(rn) << " = new_base; ";
+            }
+            o << "}";
+            return o.str();
+        }
+        return "";  // coprocessor / undefined: ignored, as in the interpreter
+    };
+    std::string body = inner();
     u32 cond = op >> 28;
-    if (cond == 14) return "g.exec_arm(" + hex(op) + ");";
-    return "if (g.cond_passed(" + std::to_string(cond) + ")) g.exec_arm(" + hex(op) + ");";
+    if (cond == 14) return body;
+    return "if (g.cond_passed(" + std::to_string(cond) + ")) { " + body + " }";
 }
 
 }  // namespace
@@ -262,9 +460,13 @@ int main(int argc, char** argv) {
     const bool have_rom = !rom_path.empty() && loaded.ok && loaded.rom.hash_matches;
     if (!have_rom) std::fprintf(stderr, "knid_recomp: ROM not available, writing empty code (interpreter only)\n");
 
-    // ---- record executed ROM instructions --------------------------------------------------------
-    // One flag per halfword of ROM and mode.
+    // ---- record executed instructions -------------------------------------------------------------
+    // ROM: one flag per halfword and mode. IWRAM: the opcode seen at each address and mode; an
+    // address that ran different code at different times (or in both modes) is left out.
+    constexpr u32 kIwramBase = 0x03000000, kIwramSize = 0x8000;
     std::vector<u8> seen_thumb(loaded.rom.data.size() / 2), seen_arm(loaded.rom.data.size() / 2);
+    struct RamSeen { u32 op = 0; u8 mode = 0; bool conflict = false; };  // mode: 1 ARM, 2 Thumb
+    std::vector<RamSeen> ram(kIwramSize / 2);
     if (have_rom) {
         auto g = std::make_unique<Gba>(loaded.rom.data, fs::path{});  // >500 KB: never on the stack
         g->reset();
@@ -276,42 +478,61 @@ int main(int argc, char** argv) {
                 // Record the instruction at the pc before each step. (If an interrupt is taken first,
                 // that instruction runs later instead; it is code either way.)
                 Gba::CpuRegs before = g->cpu_regs();
+                const bool thumb = before.cpsr & 0x20;
+                const u32 pc = before.pc;
+                if (pc - kRomBase < loaded.rom.data.size()) {
+                    (thumb ? seen_thumb : seen_arm)[(pc - kRomBase) >> 1] = 1;
+                } else if (pc - kIwramBase < kIwramSize) {
+                    auto iw = g->iwram();
+                    u32 o = pc - kIwramBase;
+                    u32 op = thumb ? u32(iw[o] | (iw[o + 1] << 8))
+                                   : u32(iw[o] | (iw[o + 1] << 8) | (iw[o + 2] << 16) | (u32(iw[o + 3]) << 24));
+                    RamSeen& r = ram[o >> 1];
+                    u8 mode = thumb ? 2 : 1;
+                    if (r.mode == 0) { r.mode = mode; r.op = op; }
+                    else if (r.mode != mode || r.op != op) r.conflict = true;
+                }
                 g->step();
-                u32 pc = before.pc;
-                if (pc >= kRomBase && pc - kRomBase < loaded.rom.data.size())
-                    ((before.cpsr & 0x20) ? seen_thumb : seen_arm)[(pc - kRomBase) >> 1] = 1;
             }
             g->finish_frame();
             audio.clear();
             g->take_audio(audio);
         }
     }
-    std::set<u32> thumb_pcs, arm_pcs;
-    for (size_t i = 0; i < seen_thumb.size(); ++i) {
-        if (seen_thumb[i]) thumb_pcs.insert(kRomBase + u32(i) * 2);
-        if (seen_arm[i]) arm_pcs.insert(kRomBase + u32(i) * 2);
-    }
     const std::vector<u8>& rom = loaded.rom.data;
     auto rd16 = [&](u32 a) { u32 o = a - kRomBase; return u16(rom[o] | (rom[o + 1] << 8)); };
     auto rd32 = [&](u32 a) { u32 o = a - kRomBase; return u32(rom[o] | (rom[o + 1] << 8) | (rom[o + 2] << 16) | (u32(rom[o + 3]) << 24)); };
 
     // ---- group into runs -----------------------------------------------------------------------
-    struct Run { bool thumb; std::vector<u32> pcs; };
-    std::vector<Run> runs;
-    auto group = [&](const std::set<u32>& pcs, bool thumb) {
-        u32 step = thumb ? 2 : 4;
-        for (u32 pc : pcs) {
-            if (runs.empty() || runs.back().thumb != thumb || runs.back().pcs.back() + step != pc ||
-                runs.back().pcs.size() >= kMaxRun)
-                runs.push_back({thumb, {}});
-            runs.back().pcs.push_back(pc);
-        }
+    struct Run {
+        bool thumb = false, ram = false;
+        std::vector<u32> pcs, ops;
     };
-    group(thumb_pcs, true);
-    group(arm_pcs, false);
+    std::vector<Run> runs;
+    auto add = [&](u32 pc, u32 op, bool thumb, bool in_ram) {
+        u32 step = thumb ? 2 : 4;
+        if (runs.empty() || runs.back().thumb != thumb || runs.back().ram != in_ram || runs.back().pcs.back() + step != pc ||
+            runs.back().pcs.size() >= kMaxRun)
+            runs.push_back({thumb, in_ram, {}, {}});
+        runs.back().pcs.push_back(pc);
+        runs.back().ops.push_back(op);
+    };
+    for (size_t i = 0; i < seen_thumb.size(); ++i)
+        if (seen_thumb[i]) add(kRomBase + u32(i) * 2, rd16(kRomBase + u32(i) * 2), true, false);
+    for (size_t i = 0; i < seen_arm.size(); ++i)
+        if (seen_arm[i]) add(kRomBase + u32(i) * 2, rd32(kRomBase + u32(i) * 2), false, false);
+    long ram_conflicts = 0;
+    for (int mode = 1; mode <= 2; ++mode)
+        for (u32 i = 0; i < ram.size(); ++i) {
+            if (ram[i].mode != mode) continue;
+            if (ram[i].conflict) { ++ram_conflicts; continue; }
+            add(kIwramBase + i * 2, ram[i].op, mode == 2, true);
+        }
 
     // ---- write ---------------------------------------------------------------------------------
     Stats st;
+    long ram_insns = 0;
+    u32 ram_blocks = 0;
     std::vector<std::ofstream> shards;
     for (int s = 0; s < kShards; ++s) {
         shards.emplace_back(fs::path(out_dir) / ("recomp_" + std::to_string(s) + ".cpp"));
@@ -321,23 +542,37 @@ int main(int argc, char** argv) {
     for (size_t id = 0; id < runs.size(); ++id) {
         const Run& r = runs[id];
         std::ostream& o = shards[id % kShards];
-        o << "template <> int Recomp::block<" << id << ">(Gba& g) {\n    int n = 0;\n    switch (g.pc_) {\n";
+        o << "template <> int Recomp::block<" << id << ">(Gba& g) {\n";
+        std::string still;  // extra stop condition for IWRAM blocks
+        if (r.ram) {
+            const u32 idx = ram_blocks++;
+            const u32 start = r.pcs.front(), len = r.pcs.back() + (r.thumb ? 2 : 4) - start;
+            o << "    static constexpr u8 kCode[] = {";
+            for (size_t i = 0; i < r.ops.size(); ++i)
+                for (int b = 0; b < (r.thumb ? 2 : 4); ++b) o << ((r.ops[i] >> (8 * b)) & 0xFF) << ",";
+            o << "};\n    if (!ram_enter(g, " << idx << ", " << hex(start) << ", kCode, " << len << ")) return 0;\n";
+            still = " || ram_changed(g, " + std::to_string(idx) + ", " + hex(start) + ", " + std::to_string(len) + ")";
+            ram_insns += long(r.pcs.size());
+        }
+        o << "    int n = 0;\n    switch (g.pc_) {\n";
         for (size_t i = 0; i < r.pcs.size(); ++i) {
             u32 pc = r.pcs[i];
+            bool native = false;
             o << "    case " << hex(pc) << ": ";
             if (r.thumb) {
-                u16 op = rd16(pc);
-                bool native = false;
+                u16 op = u16(r.ops[i]);
                 std::string body = thumb_body(pc, op, native);
                 ++st.thumb;
                 if (native) ++st.thumb_native;
-                o << "begin_thumb(g, " << hex(pc) << ", " << hex(op, 4) << "); " << body
-                  << " ++n; if (end(g, " << hex(pc + 2) << ", 0x20)) return n;";
+                o << "begin_thumb(g, " << hex(pc) << ", " << hex(op, 4) << "); " << body << " ++n; if (end(g, "
+                  << hex(pc + 2) << ", 0x20)" << still << ") return n;";
             } else {
-                u32 op = rd32(pc);
+                u32 op = r.ops[i];
+                std::string body = arm_body(pc, op, native);
                 ++st.arm;
-                o << "begin_arm(g, " << hex(pc) << ", " << hex(op) << "); " << arm_body(op)
-                  << " ++n; if (end(g, " << hex(pc + 4) << ", 0)) return n;";
+                if (native) ++st.arm_native;
+                o << "begin_arm(g, " << hex(pc) << ", " << hex(op) << ", " << (r.ram ? 1 : 2) << "); " << body
+                  << " ++n; if (end(g, " << hex(pc + 4) << ", 0)" << still << ") return n;";
             }
             o << (i + 1 < r.pcs.size() ? " [[fallthrough]];\n" : "\n");
         }
@@ -359,9 +594,12 @@ int main(int argc, char** argv) {
     if (entries == 0) t << "    {0, false, nullptr},\n";
     t << "};\n}  // namespace\n\n"
       << "std::span<const Recomp::Entry> Recomp::entries() { return {kEntries, " << entries << "}; }\n"
-      << "u64 Recomp::rom_hash() { return " << (have_rom ? knid::gba::Recomp::hash(rom) : 0) << "ull; }\n\n}  // namespace knid::gba\n";
-    std::printf("knid_recomp: %zu functions, %ld Thumb instructions (%ld translated, %ld via the interpreter's execute), "
-                "%ld ARM instructions (via the interpreter's execute)\n",
-                runs.size(), st.thumb, st.thumb_native, st.thumb - st.thumb_native, st.arm);
+      << "u64 Recomp::rom_hash() { return " << (have_rom ? knid::gba::Recomp::hash(rom) : 0) << "ull; }\n"
+      << "u32 Recomp::ram_blocks() { return " << ram_blocks << "; }\n\n}  // namespace knid::gba\n";
+    std::printf("knid_recomp: %zu functions (%u from IWRAM, %ld instructions; %ld IWRAM addresses left out: code changed)\n"
+                "  Thumb: %ld instructions, %ld translated, %ld via the interpreter's execute\n"
+                "  ARM:   %ld instructions, %ld translated, %ld via the interpreter's execute\n",
+                runs.size(), ram_blocks, ram_insns, ram_conflicts, st.thumb, st.thumb_native, st.thumb - st.thumb_native,
+                st.arm, st.arm_native, st.arm - st.arm_native);
     return 0;
 }
