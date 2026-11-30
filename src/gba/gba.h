@@ -48,7 +48,11 @@ enum Key : u16 {
     kKeyL = 1 << 9,
 };
 
+struct Recomp;
+
 class Gba {
+    friend struct Recomp;  // generated code (recomp.h)
+
 public:
     // save_path: battery save file (SRAM). Loaded if it exists, written by flush_save().
     Gba(std::vector<u8> rom, std::filesystem::path save_path);
@@ -72,8 +76,23 @@ public:
     // a loop over step(), so stepping reproduces it; used to find the first instruction at which
     // two machines diverge (tools/knid_lockstep).
     int step();
-    // True once step() has reached the start of VBlank (cleared by run_frame()).
+    // Recompiled code (docs/recompilation.md). Builds made with KNID_RECOMP=ON contain C++ generated
+    // from the user's ROM; set_recomp(true) turns it on if this machine's ROM is the one it was
+    // generated from, and returns whether it is on. Off by default and in builds without it. It
+    // changes nothing observable: compiled code stops only at instruction boundaries, so states,
+    // saves and timing are the same as the interpreter's.
+    bool set_recomp(bool on);
+    bool recomp() const { return recomp_; }
+    // Debug: compiled code returns after every instruction (lockstep uses it to pinpoint a difference).
+    void set_recomp_single_step(bool on) { recomp_single_ = on; }
+    // Instructions run so far by compiled code and by the interpreter (not machine state).
+    struct RecompStats { u64 compiled = 0, interpreted = 0; };
+    RecompStats recomp_stats() const { return recomp_stats_; }
+    // True once step() has reached the start of VBlank.
     bool frame_done() const { return frame_done_; }
+    // run_frame() is start_frame(), step() until frame_done(), finish_frame(). For tools that step.
+    void start_frame() { frame_done_ = false; }
+    void finish_frame();
     // 240x160 pixels, BGR555 (GBA native, bit 15 unused).
     const u16* framebuffer() const { return frame_.data(); }
     // Widescreen: extra columns per side to render (0 = off, the default). framebuffer() is
@@ -245,6 +264,9 @@ private:
     bool halted_ = false;
     bool intr_wait_ = false;  // an IntrWait SWI is waiting and will be re-executed
     u32 bios_latch_ = 0xE129F000;
+    bool recomp_ = false;  // not machine state: never saved
+    RecompStats recomp_stats_;
+    bool recomp_single_ = false;
     u32 last_fetch_ = 0;
     std::array<u32, 16> wait_n_{}, wait_s_{};  // per region (addr >> 24): 16-bit access cycles
 

@@ -1,5 +1,6 @@
 // Top level: construction, reset, frame loop/scheduler, interrupts, DMA and timers.
 #include "gba.h"
+#include "recomp.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -92,14 +93,35 @@ int Gba::step() {
             return 0;
         }
     }
+    if (recomp_) {
+        // Interrupt entry stays with the interpreter (cpu_step), exactly as without compiled code.
+        const bool irq = (io_[0x208] & 1) && (io16(io_, 0x200) & io16(io_, 0x202)) && !(cpsr_ & 0x80);
+        if (!irq) {
+            if (Recomp::Block block = Recomp::find(pc_, cpsr_ & 0x20)) {
+                const int n = block(*this);
+                recomp_stats_.compiled += u32(n);
+                return n;
+            }
+        }
+    }
     cpu_step();
     tick(std::max<u32>(cycles_, 1));
+    ++recomp_stats_.interpreted;
     return 1;
 }
 
+bool Gba::set_recomp(bool on) {
+    recomp_ = on && Recomp::matches(rom_);
+    return recomp_;
+}
+
 void Gba::run_frame() {
-    frame_done_ = false;
+    start_frame();
     while (!frame_done_) step();
+    finish_frame();
+}
+
+void Gba::finish_frame() {
     ++frame_count_;
     if (sram_dirty_ && ++sram_dirty_frames_ >= 60) flush_save();
 }
