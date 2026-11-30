@@ -19,7 +19,9 @@
 namespace knid::gba {
 
 struct Recomp {
-    using Block = int (*)(Gba&);  // returns the number of instructions executed (>= 1)
+    // Returns the number of instructions executed, or 0 if the block did not run (an IWRAM block
+    // whose bytes in RAM no longer match the code it was compiled from).
+    using Block = int (*)(Gba&);
     struct Entry {
         u32 addr;
         bool thumb;
@@ -29,6 +31,7 @@ struct Recomp {
     // Provided by the generated code, or by recomp_none.cpp in builds without it.
     static std::span<const Entry> entries();
     static u64 rom_hash();  // hash() of the ROM the code was generated from (0 = no code)
+    static u32 ram_blocks();  // number of IWRAM blocks (each has its own verification slot)
 
     static u64 hash(const std::vector<u8>& rom);  // FNV-1a, 64-bit
     static bool matches(const std::vector<u8>& rom);
@@ -51,9 +54,10 @@ struct Recomp {
         g.last_fetch_ = op | (u32(op) << 16);
         g.r_[15] = pc + 4;
     }
-    static void begin_arm(Gba& g, u32 pc, u32 op) {
+    // fetch_mult: 2 on the 16-bit ROM bus, 1 in IWRAM (as Gba::fetch32).
+    static void begin_arm(Gba& g, u32 pc, u32 op, u32 fetch_mult) {
         g.branched_ = false;
-        g.cycles_ = g.wait_s_[(pc >> 24) & 15] * 2;  // the ROM bus is 16 bits wide
+        g.cycles_ = g.wait_s_[(pc >> 24) & 15] * fetch_mult;
         g.last_fetch_ = op;
         g.r_[15] = pc + 8;
     }
@@ -62,6 +66,31 @@ struct Recomp {
         if (!g.branched_) g.pc_ = next;
         g.tick(std::max<u32>(g.cycles_, 1));
         return g.branched_ || g.frame_done_ || g.halted_ || g.recomp_single_ || (g.cpsr_ & cpu_ops::kFlagT) != tflag || irq(g);
+    }
+
+    // ---- code that runs from IWRAM ----------------------------------------------------------------
+    // A block compiled from IWRAM code runs only while IWRAM holds exactly the bytes it was compiled
+    // from. The check is a byte compare, skipped while no write has touched the block's pages since
+    // the last successful check (Gba::iwram_gen_). Inside the block, a write to those pages ends it
+    // after the current instruction, so changed code is checked again before it runs.
+    static u64 ram_pages(const Gba& g, u32 start, u32 len) {
+        u64 sum = 0;
+        for (u32 p = (start & 0x7FFF) >> 8; p <= ((start + len - 1) & 0x7FFF) >> 8; ++p) sum += g.iwram_gen_[p];
+        return sum;
+    }
+    static bool ram_enter(Gba& g, u32 idx, u32 start, const u8* code, u32 len) {
+        if (g.ram_ok_.size() <= idx) {
+            g.ram_ok_.resize(ram_blocks());
+            g.ram_snap_.resize(ram_blocks());
+        }
+        const u64 now = ram_pages(g, start, len);
+        if (g.ram_ok_[idx] && g.ram_snap_[idx] == now) return true;
+        g.ram_ok_[idx] = std::equal(code, code + len, g.iwram_.begin() + (start & 0x7FFF));
+        g.ram_snap_[idx] = now;
+        return g.ram_ok_[idx];
+    }
+    static bool ram_changed(const Gba& g, u32 idx, u32 start, u32 len) {
+        return ram_pages(g, start, len) != g.ram_snap_[idx];
     }
 };
 

@@ -7,32 +7,41 @@
 namespace knid::gba {
 
 namespace {
-constexpr u32 kRomBase = 0x08000000;
 constexpr u32 kPageBits = 12;
-constexpr u32 kPages = 0x02000000 >> kPageBits;  // the 32 MiB ROM window
+constexpr u32 kRomBase = 0x08000000, kRomSize = 0x02000000;  // the 32 MiB ROM window
+constexpr u32 kIwramBase = 0x03000000, kIwramSize = 0x8000;  // IWRAM (not its mirrors)
 
-// One table per mode, split into 4 KiB pages allocated only where there is code.
+// One table per region and mode, split into 4 KiB pages allocated only where there is code.
+template <u32 Base, u32 Size>
 struct Table {
-    std::array<std::unique_ptr<Recomp::Block[]>, kPages> pages;
+    std::array<std::unique_ptr<Recomp::Block[]>, (Size >> kPageBits)> pages;
+    static bool in(u32 addr) { return addr - Base < Size; }
     void add(u32 addr, Recomp::Block b) {
-        u32 off = addr - kRomBase;
+        u32 off = addr - Base;
         auto& page = pages[off >> kPageBits];
         if (!page) page = std::make_unique<Recomp::Block[]>((1u << kPageBits) / 2);
         page[(off & ((1u << kPageBits) - 1)) >> 1] = b;
     }
     Recomp::Block get(u32 addr) const {
-        u32 off = addr - kRomBase;
-        if (off >= 0x02000000) return nullptr;
+        u32 off = addr - Base;
+        if (off >= Size) return nullptr;
         const auto& page = pages[off >> kPageBits];
         return page ? page[(off & ((1u << kPageBits) - 1)) >> 1] : nullptr;
     }
 };
 
-const std::array<Table, 2>& tables() {
+struct Tables {
+    std::array<Table<kRomBase, kRomSize>, 2> rom;  // [thumb]
+    std::array<Table<kIwramBase, kIwramSize>, 2> iwram;
+};
+
+const Tables& tables() {
     static const auto t = [] {
-        auto out = std::make_unique<std::array<Table, 2>>();
-        for (const Recomp::Entry& e : Recomp::entries())
-            if (e.addr >= kRomBase && e.addr < kRomBase + 0x02000000) (*out)[e.thumb ? 1 : 0].add(e.addr, e.block);
+        auto out = std::make_unique<Tables>();
+        for (const Recomp::Entry& e : Recomp::entries()) {
+            if (Table<kRomBase, kRomSize>::in(e.addr)) out->rom[e.thumb ? 1 : 0].add(e.addr, e.block);
+            else if (Table<kIwramBase, kIwramSize>::in(e.addr)) out->iwram[e.thumb ? 1 : 0].add(e.addr, e.block);
+        }
         return out;
     }();
     return *t;
@@ -49,6 +58,9 @@ bool Recomp::matches(const std::vector<u8>& rom) {
     return rom_hash() != 0 && !entries().empty() && hash(rom) == rom_hash();
 }
 
-Recomp::Block Recomp::find(u32 pc, bool thumb) { return tables()[thumb ? 1 : 0].get(pc); }
+Recomp::Block Recomp::find(u32 pc, bool thumb) {
+    const Tables& t = tables();
+    return (pc >> 24) == 0x03 ? t.iwram[thumb ? 1 : 0].get(pc) : t.rom[thumb ? 1 : 0].get(pc);
+}
 
 }  // namespace knid::gba

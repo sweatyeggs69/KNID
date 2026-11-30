@@ -155,6 +155,7 @@ bool Gba::hle_swi(u32 n) {
 void Gba::hle_soft_reset() {
     u8 flag = iwram_[0x7FFA];
     for (u32 a = 0x7E00; a < 0x8000; ++a) iwram_[a] = 0;
+    iwram_touch_all();
     switch_mode(0x13);
     r_[13] = 0x03007FE0;
     r_[14] = 0;
@@ -176,7 +177,10 @@ void Gba::hle_register_ram_reset(u32 flags) {
     io_[0] = 0x80;
     io_[1] = 0;
     if (flags & 0x01) ewram_.fill(0);
-    if (flags & 0x02) std::fill(iwram_.begin(), iwram_.begin() + 0x7E00, 0);
+    if (flags & 0x02) {
+        std::fill(iwram_.begin(), iwram_.begin() + 0x7E00, 0);
+        iwram_touch_all();
+    }
     if (flags & 0x04) pal_.fill(0);
     if (flags & 0x08) vram_.fill(0);
     if (flags & 0x10) oam_.fill(0);

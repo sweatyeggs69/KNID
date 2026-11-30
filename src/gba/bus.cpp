@@ -155,7 +155,7 @@ void Gba::write8(u32 a, u8 v) {
     cycles_ += wait_n_[region];
     switch (a >> 24) {
         case 0x02: ewram_[a & 0x3FFFF] = v; return;
-        case 0x03: iwram_[a & 0x7FFF] = v; return;
+        case 0x03: iwram_[a & 0x7FFF] = v; iwram_touch(a); return;
         case 0x04:
             if ((a & 0xFFFFFF) < 0x400) io_write8(a & 0x3FF, v);
             return;
@@ -180,7 +180,7 @@ void Gba::write16(u32 a, u16 v) {
     cycles_ += wait_n_[region];
     switch (a >> 24) {
         case 0x02: st16(&ewram_[a & 0x3FFFF], v); return;
-        case 0x03: st16(&iwram_[a & 0x7FFF], v); return;
+        case 0x03: st16(&iwram_[a & 0x7FFF], v); iwram_touch(a); return;
         case 0x04:
             if ((a & 0xFFFFFF) >= 0x400) return;
             if ((a & 0x3FE) >= 0xA0 && (a & 0x3FE) < 0xA8) { apu_fifo_push((a & 4) ? 1 : 0, v, 2); return; }
@@ -200,7 +200,7 @@ void Gba::write32(u32 a, u32 v) {
     cycles_ += wait_n_[region] + (narrow_bus(region) ? wait_s_[region] : 0);
     switch (a >> 24) {
         case 0x02: st32(&ewram_[a & 0x3FFFF], v); return;
-        case 0x03: st32(&iwram_[a & 0x7FFF], v); return;
+        case 0x03: st32(&iwram_[a & 0x7FFF], v); iwram_touch(a); return;
         case 0x04:
             if ((a & 0xFFFFFF) >= 0x400) return;
             if ((a & 0x3FC) == 0xA0 || (a & 0x3FC) == 0xA4) { apu_fifo_push((a & 4) ? 1 : 0, v, 4); return; }
