@@ -58,6 +58,13 @@ bool Recomp::matches(const std::vector<u8>& rom) {
     return rom_hash() != 0 && !entries().empty() && hash(rom) == rom_hash();
 }
 
+bool Recomp::end(Gba& g, u32 next, u32 tflag) {
+    if (!g.branched_) g.pc_ = next;
+    g.tick(std::max<u32>(g.cycles_, 1));
+    return g.branched_ || g.frame_done_ || g.halted_ || g.recomp_single_ || (g.cpsr_ & cpu_ops::kFlagT) != tflag ||
+           irq(g);
+}
+
 Recomp::Block Recomp::find(u32 pc, bool thumb) {
     const Tables& t = tables();
     return (pc >> 24) == 0x03 ? t.iwram[thumb ? 1 : 0].get(pc) : t.rom[thumb ? 1 : 0].get(pc);

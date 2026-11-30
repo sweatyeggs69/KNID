@@ -62,11 +62,9 @@ struct Recomp {
         g.r_[15] = pc + 8;
     }
     // The rest of Gba::step(). Returns true when the block must hand back to the dispatcher.
-    static bool end(Gba& g, u32 next, u32 tflag) {
-        if (!g.branched_) g.pc_ = next;
-        g.tick(std::max<u32>(g.cycles_, 1));
-        return g.branched_ || g.frame_done_ || g.halted_ || g.recomp_single_ || (g.cpsr_ & cpu_ops::kFlagT) != tflag || irq(g);
-    }
+    // Out of line (recomp.cpp): it follows every compiled instruction, so inlining it would make
+    // the generated code several times larger for little gain.
+    static bool end(Gba& g, u32 next, u32 tflag);
 
     // ---- code that runs from IWRAM ----------------------------------------------------------------
     // A block compiled from IWRAM code runs only while IWRAM holds exactly the bytes it was compiled
