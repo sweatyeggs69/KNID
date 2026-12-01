@@ -32,6 +32,8 @@
 #include "app/licenses.h"
 #include "app/theme.h"
 #include "app/toast.h"
+#include "app/picked_file.h"
+#include "app/touch_pad.h"
 #include "gba/gba.h"
 #include "options/input.h"
 #include "options/menu_pad.h"
@@ -289,7 +291,9 @@ bool App::init_window() {
         game_ = make_gba(true);
         presenter_->reset_history();
     });
+#if !defined(__ANDROID__)  // no HTTP client on Android yet (the desktop builds use the system's)
     register_options_tab("Achievements", [this](Config&) { achievements_->draw_tab(); });
+#endif
     // Shortcuts and the save on quit use the current slot, Slot 1 until the player picks another.
     // (0 was the Auto slot, removed in favor of Slot 1.)
     slot_ = config_.get_int("states.current_slot", states::kDefaultSlot);
@@ -307,7 +311,9 @@ bool App::init_window() {
                                         i.exists ? slot_ : -1, toast::Style::Info);
                          },
                          [this] { if (game_ && screen_ == Screen::Game) save_new_slot(); }});
+#if !defined(__ANDROID__)  // Android updates come as a new APK
     register_options_tab("Updates", [this](Config& c) { update_ui::draw_tab(*updater_, c); });
+#endif
     register_options_tab("About", [](Config&) {
         const auto& c = theme::palette();
         ImGui::TextUnformatted("KNID " KNID_VERSION);
@@ -332,7 +338,9 @@ bool App::init_window() {
     });
     update_ui::set_restart_handler([this] { running_ = false; });  // relaunched after shutdown()
     // No network in scripted test runs, unless a test feed is set.
+#if !defined(__ANDROID__)
     if (opt_.frames < 0 || std::getenv("KNID_UPDATE_URL")) update_ui::init(*updater_, config_);
+#endif
     SDL_ShowWindow(window_);
     return true;
 }
@@ -455,7 +463,12 @@ void App::start_game() {
     if (audio_) SDL_ClearAudioStream(audio_);
     presenter_->reload();
     controls_->reload();
+    touch_pad::reset();
+#if defined(__ANDROID__)
+    presenter_->show_message("Menu or Back: settings menu", 3.0);
+#else
     presenter_->show_message("F1 or Esc: settings menu", 3.0);
+#endif
     set_options_menu_quit_handler([this] { return_to_launcher(); });
 }
 
@@ -463,6 +476,7 @@ void App::start_game() {
 
 void App::set_menu_open(bool open) {
     if (open && !options_menu_open()) menu_pad::reset();  // nothing pressed before it acts in it
+    if (open) touch_pad::reset();
     options_menu_set_open(open);
 }
 
@@ -482,8 +496,25 @@ void App::handle_event(const SDL_Event& e) {
     menu_pad::handle_event(e, route_event(e));
 }
 
-bool App::route_event(const SDL_Event& e) {
+bool App::route_event(const SDL_Event& in) {
+    SDL_Event e = in;
+    if ((e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP) && e.key.key == SDLK_AC_BACK) {
+        // Android's back button works like Esc: opens the settings menu in game, closes it.
+        e.key.key = SDLK_ESCAPE;
+        e.key.scancode = SDL_SCANCODE_ESCAPE;
+    }
     if (e.type == SDL_EVENT_QUIT) { running_ = false; return false; }
+    if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND || e.type == SDL_EVENT_TERMINATING) {
+        // Android may stop the app at any time once it is in the background: keep the game's save
+        // and, as on quitting, the current save state slot.
+        touch_pad::reset();
+        if (game_) {
+            game_->flush_save();
+            auto_save();
+        }
+        return false;
+    }
+    if (screen_ == Screen::Game && !options_menu_open() && touch_pad::handle_event(e)) return true;
     if (e.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED || e.type == SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED)
         update_refresh_rate();
     // Controller hotplug goes to both input managers (the game's and the settings menu's), so a
@@ -560,7 +591,7 @@ void App::update_emulation() {
         game_->set_wide_margin(display::wide_margin(presenter_->settings().aspect));
         while (script_pos_ < script_.size() && script_[script_pos_].first <= game_frames_)
             script_keys_ = script_[script_pos_++].second;
-        game_->set_keys(std::uint16_t(controls_->poll_frame() | script_keys_));
+        game_->set_keys(std::uint16_t(controls_->poll_frame() | script_keys_ | touch_pad::keys()));
         game_->run_frame();
         play_rumble(rumble_watch_.step(game_->iwram(), game_->ewram()));  // before the cheats refill anything
         if (cheats_allowed()) cheats::apply(game_->ewram_mut(), game_->iwram_mut(), cheat_flags());
@@ -801,14 +832,22 @@ void App::draw_first_run() {
     ImVec2 ds = ImGui::GetIO().DisplaySize;
     begin_card("##firstrun", ImVec2(std::min(560.0f, ds.x - 40), 0));
     draw_card_logo();
+#if defined(__ANDROID__)
+    theme::centered_text("Kirby: Nightmare in Dream Land, native on your device", theme::font_small(), c.ink_muted);
+#else
     theme::centered_text("Kirby: Nightmare in Dream Land, native on your computer", theme::font_small(), c.ink_muted);
+#endif
     ImGui::Dummy(ImVec2(0, 8));
     ImGui::PushTextWrapPos(0);
     ImGui::TextUnformatted(
         "To play, choose your own copy of the game: a ROM file dumped from your cartridge of "
         "Kirby: Nightmare in Dream Land (USA).");
     ImGui::PushFont(theme::font_small());
+#if defined(__ANDROID__)
+    ImGui::TextColored(c.ink_muted, "KNID keeps a copy in its own private storage. It never uploads or changes your file.");
+#else
     ImGui::TextColored(c.ink_muted, "KNID only remembers where the file is. It never copies, uploads or changes it.");
+#endif
     ImGui::PopFont();
     ImGui::PopTextWrapPos();
     ImGui::Dummy(ImVec2(0, 8));
@@ -1137,8 +1176,10 @@ void App::draw_states_tab() {
         states_msg_err_ = !ok;
     }
     ImGui::EndDisabled();
+#if !defined(__ANDROID__)  // the app's own storage cannot be opened in a file manager
     ImGui::SameLine();
     if (ImGui::Button("Show folder")) SDL_OpenURL(file_url(store_->dir()).c_str());
+#endif
     ImGui::SameLine();
     ImGui::BeginDisabled(!game_);
     if (ImGui::Button("Save to new slot")) save_new_slot();
@@ -1374,6 +1415,11 @@ void App::draw_save_section() {
     const auto& c = theme::palette();
     theme::section("Saves");
     fs::path saves = config_.pref_dir() / "saves";
+#if defined(__ANDROID__)
+    ImGui::TextWrapped("Saves are kept in KNID's own storage, which is removed if KNID is uninstalled. "
+                       "Export your save to keep a copy.");
+    ImGui::BeginDisabled(!rom_.ok);
+#else
     ImGui::TextWrapped("%s", saves.string().c_str());
     if (ImGui::Button("Show save folder")) {
         std::error_code ec;
@@ -1382,6 +1428,7 @@ void App::draw_save_section() {
     }
     ImGui::BeginDisabled(!rom_.ok);
     same_line_if_fits("Import save...");
+#endif
     if (ImGui::Button("Import save...")) {
         static const SDL_DialogFileFilter filters[] = {{"Game saves", "sav;srm;sa1;dsv"}, {"All files", "*"}};
         SDL_ShowOpenFileDialog(
@@ -1621,9 +1668,11 @@ void App::draw_game_tab(Config& config) {
     ImGui::SameLine();
     ImGui::TextDisabled("Takes effect the next time the game starts.");
 
+#if !defined(__ANDROID__)
     theme::section("Shortcut");
     ImGui::TextWrapped("A shortcut starts the game directly, skipping the launcher.");
     draw_shortcut_controls();
+#endif
 }
 
 void App::draw_shortcut_controls() {
@@ -1773,31 +1822,92 @@ int App::run() {
         update_ui::tick(*updater_, config_);
         {
             std::lock_guard<std::mutex> lock(pick_mutex_);
-            if (picked_rom_) { accept_rom(utf8_path(*picked_rom_)); picked_rom_.reset(); }
+            // On Android the picker returns content:// URIs: files are copied in (and exports out)
+            // through the app's own storage. Elsewhere these are the paths themselves.
+            const fs::path imports = config_.pref_dir() / "imports";
+            if (picked_rom_) {
+                if (picked_file::is_uri(*picked_rom_)) {
+                    std::string err;
+                    fs::path copy = picked_file::local(*picked_rom_, imports / "picked.gba", &err);
+                    VerifiedRom v = copy.empty() ? VerifiedRom{} : verify_rom(copy);
+                    if (copy.empty()) {
+                        rom_error_ = err;
+                    } else if (!v.ok) {
+                        rom_error_ = v.error;
+                    } else {
+                        // Kept in the app's storage; the save is named by the ROM's hash.
+                        const fs::path kept = config_.pref_dir() / "rom" / "Kirby - Nightmare in Dream Land.gba";
+                        std::error_code ec;
+                        fs::create_directories(kept.parent_path(), ec);
+                        fs::rename(copy, kept, ec);
+                        if (ec) rom_error_ = "Could not keep the ROM: " + ec.message();
+                        else accept_rom(kept);
+                    }
+                    std::error_code ec;
+                    fs::remove(imports / "picked.gba", ec);
+                } else {
+                    accept_rom(utf8_path(*picked_rom_));
+                }
+                picked_rom_.reset();
+            }
             if (picked_import_) {
-                prepare_import(utf8_path(*picked_import_));
+                std::string err;
+                fs::path local = picked_file::local(*picked_import_, imports / "Imported save.sav", &err);
+                if (local.empty()) save_message(err, true);
+                else prepare_import(local);
                 picked_import_.reset();
                 if (pending_save_) options_menu_set_open(true);
             }
-            if (picked_export_) { export_save(utf8_path(*picked_export_)); picked_export_.reset(); }
+            if (picked_export_) {
+                if (picked_file::is_uri(*picked_export_)) {
+                    const fs::path tmp = config_.pref_dir() / "exports" / "export.sav";
+                    std::error_code ec;
+                    fs::create_directories(tmp.parent_path(), ec);
+                    export_save(tmp);
+                    std::string err;
+                    if (!save_msg_error_) {
+                        if (picked_file::deliver(tmp, *picked_export_, &err))
+                            save_message("Exported the save (raw 32 KiB, works in mGBA, VBA-M and RetroArch).", false);
+                        else
+                            save_message(err, true);
+                    }
+                    fs::remove(tmp, ec);
+                } else {
+                    export_save(utf8_path(*picked_export_));
+                }
+                picked_export_.reset();
+            }
             if (picked_state_export_ && store_) {
                 std::string err;
-                bool ok = store_->export_slot(file_slot_, utf8_path(*picked_state_export_), &err);
+                const bool uri = picked_file::is_uri(*picked_state_export_);
+                const fs::path tmp = config_.pref_dir() / "exports" / "export.knst";
+                if (uri) {
+                    std::error_code ec;
+                    fs::create_directories(tmp.parent_path(), ec);
+                }
+                bool ok = store_->export_slot(file_slot_, uri ? tmp : utf8_path(*picked_state_export_), &err);
+                if (ok && uri) ok = picked_file::deliver(tmp, *picked_state_export_, &err);
+                if (uri) {
+                    std::error_code ec;
+                    fs::remove(tmp, ec);
+                }
                 states_msg_ = ok ? "Exported " + states::slot_name(file_slot_) + "." : err;
                 states_msg_err_ = !ok;
                 picked_state_export_.reset();
             }
             if (picked_state_import_ && store_) {
                 std::string err;
-                bool ok = store_->import_into(file_slot_, utf8_path(*picked_state_import_), &err);
+                fs::path local = picked_file::local(*picked_state_import_, imports / "Imported state.knst", &err);
+                bool ok = !local.empty() && store_->import_into(file_slot_, local, &err);
                 states_msg_ = ok ? "Imported into " + states::slot_name(file_slot_) + "." : err;
                 states_msg_err_ = !ok;
                 picked_state_import_.reset();
             }
             if (picked_bios_) {
-                config_.set_file("bios.path", *picked_bios_);
                 std::string err;
-                if (!load_bios(&err)) {
+                fs::path local = picked_file::local(*picked_bios_, config_.pref_dir() / "bios" / "gba_bios.bin", &err);
+                config_.set_file("bios.path", path_utf8(local));
+                if (local.empty() || !load_bios(&err)) {
                     config_.erase("bios.path");
                     info_ = err.empty() ? "Could not read that BIOS file." : err;
                 } else {
@@ -1808,6 +1918,7 @@ int App::run() {
             }
         }
 
+        if (touch_pad::take_menu_press() && screen_ == Screen::Game && !options_menu_open()) set_menu_open(true);
         update_speed();
 
         // How many emulated frames this refresh.
@@ -1869,15 +1980,19 @@ int App::run() {
             } else {
                 presenter_->draw(game_->wide_framebuffer(), game_->wide_width(), controls_->remap_prompt());
             }
-            if (toast) {  // small save-state notice with the slot's thumbnail
+            const bool touch = touch_pad::visible();
+            if (toast || touch) {  // small save-state notice with the slot's thumbnail; touch controls
                 new_ui_frame();
-                toast::draw();
+                if (touch)
+                    touch_pad::draw(ImGui::GetForegroundDrawList(), ImGui::GetIO().DisplaySize.x,
+                                    ImGui::GetIO().DisplaySize.y);
+                if (toast) toast::draw();
                 ImGui::Render();
                 ImGuiIO& io = ImGui::GetIO();
                 SDL_SetRenderScale(renderer_, io.DisplayFramebufferScale.x, io.DisplayFramebufferScale.y);
                 ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer_);
                 SDL_SetRenderScale(renderer_, 1, 1);
-                if (!opt_.screenshot.empty() && reached_end) capture_window(opt_.screenshot.string());
+                if (!opt_.screenshot.empty() && reached_end && toast) capture_window(opt_.screenshot.string());
             } else {
                 menu_pad::discard_queued();  // no ImGui frame ran, so nothing else drains its input queue
             }

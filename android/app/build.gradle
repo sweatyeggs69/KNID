@@ -1,0 +1,149 @@
+// KNID for Android: the same C++ game and launcher as the desktop builds (built by the repository's
+// CMakeLists.txt into libmain.so), run by SDL's Java activity.
+//
+//   cd android && ./gradlew assembleRelease
+//
+// needs the Android SDK (ANDROID_HOME or local.properties), NDK 27.2.12479018, git, and a host C++
+// compiler + cmake (to render the app icon). The APK lands in app/build/outputs/apk/release/.
+//
+// Signing: with KNID_KEYSTORE (path to a .jks), KNID_KEYSTORE_PASSWORD, KNID_KEY_ALIAS and
+// KNID_KEY_PASSWORD set, the release APK is signed with that key. Without them it is signed with
+// the debug key, which installs fine but cannot update an APK signed with a different key.
+plugins {
+    id 'com.android.application'
+}
+
+def repoRoot = file("$rootDir/..")
+def cmakeLists = new File(repoRoot, "CMakeLists.txt").text
+def knidVersion = (cmakeLists =~ /project\(knid LANGUAGES C CXX VERSION ([0-9.]+)\)/)[0][1]
+def versionParts = knidVersion.tokenize('.').collect { it as int }
+// SDL's Java side must match the SDL that CMake builds, so take its tag from CMakeLists.txt.
+def sdlTag = (cmakeLists =~ /GIT_REPOSITORY https:\/\/github.com\/libsdl-org\/SDL.git\s+GIT_TAG (\S+)/)[0][1]
+
+def hostTools = file("$buildDir/host-tools")
+def iconTool = new File(hostTools, "knid_icon")
+def sdlJava = file("$buildDir/sdl-$sdlTag")
+def iconRes = file("$buildDir/generated/knid-icons")
+
+def keystorePath = System.getenv("KNID_KEYSTORE")
+def haveKeystore = keystorePath != null && !keystorePath.isEmpty() && new File(keystorePath).exists()
+
+android {
+    namespace = "tech.mcclain.knid"
+    compileSdk = 35
+    ndkVersion = "27.2.12479018"
+
+    defaultConfig {
+        applicationId = "tech.mcclain.knid"
+        minSdk = 24
+        targetSdk = 35
+        versionName = knidVersion
+        versionCode = versionParts[0] * 10000 + versionParts[1] * 100 + versionParts[2]
+        ndk {
+            abiFilters 'arm64-v8a', 'armeabi-v7a', 'x86_64'
+        }
+        externalNativeBuild {
+            cmake {
+                arguments "-DANDROID_STL=c++_static",
+                          "-DKNID_VENDOR_SDL=ON",
+                          "-DKNID_BUILD_TESTS=OFF",
+                          "-DKNID_BUILD_TOOLS=OFF",
+                          "-DKNID_HOST_ICON_TOOL=${iconTool.absolutePath}",
+                          "-DFETCHCONTENT_BASE_DIR=${repoRoot.absolutePath}/.deps/android"
+                targets "knid"
+            }
+        }
+    }
+
+    signingConfigs {
+        if (haveKeystore) {
+            knid {
+                storeFile file(keystorePath)
+                storePassword System.getenv("KNID_KEYSTORE_PASSWORD")
+                keyAlias System.getenv("KNID_KEY_ALIAS")
+                keyPassword System.getenv("KNID_KEY_PASSWORD")
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig haveKeystore ? signingConfigs.knid : signingConfigs.debug
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path "$repoRoot/CMakeLists.txt"
+            version "3.31.6"
+        }
+    }
+
+    sourceSets {
+        main {
+            java.srcDirs += "$sdlJava/android-project/app/src/main/java"
+            res.srcDirs += iconRes
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    lint {
+        abortOnError = false
+        checkReleaseBuilds = false
+    }
+}
+
+// SDL's Java activity, at the same tag as the native SDL.
+tasks.register('fetchSdlJava') {
+    outputs.dir sdlJava
+    doLast {
+        if (!new File(sdlJava, "android-project").exists()) {
+            delete sdlJava
+            exec {
+                commandLine 'git', 'clone', '--quiet', '--depth', '1', '--branch', sdlTag,
+                            '--filter=blob:none', '--sparse', 'https://github.com/libsdl-org/SDL.git', sdlJava.absolutePath
+            }
+            exec {
+                workingDir sdlJava
+                commandLine 'git', 'sparse-checkout', 'set', 'android-project/app/src/main/java'
+            }
+        }
+    }
+}
+
+// knid_icon for this computer: renders the launcher icons here and the embedded icon in CMake.
+tasks.register('buildHostIconTool') {
+    inputs.file "$repoRoot/tools/knid_icon/main.cpp"
+    outputs.file iconTool
+    doLast {
+        exec {
+            commandLine 'cmake', '-S', repoRoot.absolutePath, '-B', hostTools.absolutePath,
+                        '-DCMAKE_BUILD_TYPE=Release', '-DKNID_FETCH_SDL=OFF', '-DKNID_BUILD_TESTS=OFF',
+                        '-DKNID_BUILD_TOOLS=OFF', '-DCMAKE_RUNTIME_OUTPUT_DIRECTORY=' + hostTools.absolutePath
+        }
+        exec { commandLine 'cmake', '--build', hostTools.absolutePath, '--target', 'knid_icon' }
+    }
+}
+
+tasks.register('generateIcons') {
+    dependsOn 'buildHostIconTool'
+    inputs.file iconTool
+    outputs.dir iconRes
+    doLast {
+        ['mdpi': 48, 'hdpi': 72, 'xhdpi': 96, 'xxhdpi': 144, 'xxxhdpi': 192].each { density, px ->
+            def dir = new File(iconRes, "mipmap-$density")
+            dir.mkdirs()
+            exec { commandLine iconTool.absolutePath, '--png', "$px", new File(dir, "ic_launcher.png").absolutePath }
+        }
+    }
+}
+
+preBuild.dependsOn 'fetchSdlJava', 'generateIcons'
+tasks.configureEach { t ->
+    if (t.name.startsWith('configureCMake') || t.name.startsWith('buildCMake')) t.dependsOn 'buildHostIconTool'
+}

@@ -24,7 +24,20 @@ option(KNID_PACKAGE "Add packaging targets (Windows zip, Linux AppDir install)" 
 
 # App icon renderer (original procedural artwork); used for the macOS .icns, Windows .ico and
 # the Linux icon.
-add_executable(knid_icon tools/knid_icon/main.cpp)
+# When cross-compiling (the Android build) it cannot run on the build machine, so a host build of
+# it is passed in as KNID_HOST_ICON_TOOL instead.
+set(KNID_HOST_ICON_TOOL "" CACHE FILEPATH "Host build of knid_icon (cross builds only)")
+if(CMAKE_CROSSCOMPILING)
+    if(NOT KNID_HOST_ICON_TOOL)
+        message(FATAL_ERROR "Cross-compiling: build knid_icon for the host first and pass -DKNID_HOST_ICON_TOOL=<path>")
+    endif()
+    set(knid_icon_cmd "${KNID_HOST_ICON_TOOL}")
+    set(knid_icon_dep "${KNID_HOST_ICON_TOOL}")
+else()
+    add_executable(knid_icon tools/knid_icon/main.cpp)
+    set(knid_icon_cmd knid_icon)
+    set(knid_icon_dep knid_icon)
+endif()
 
 # Core: ROM loading and verification. No SDL dependency, so it can be tested headless.
 add_library(knid_core STATIC
@@ -207,10 +220,10 @@ if(TARGET SDL3::SDL3)
     set(icon_png "${CMAKE_CURRENT_BINARY_DIR}/knid-icon-512.png")
     set(out "${CMAKE_CURRENT_BINARY_DIR}/image_icon.cpp")
     add_custom_command(OUTPUT "${out}"
-        COMMAND knid_icon --png 512 "${icon_png}"
+        COMMAND ${knid_icon_cmd} --png 512 "${icon_png}"
         COMMAND "${CMAKE_COMMAND}" -DINPUT=${icon_png} -DOUTPUT=${out}
                 -DSYMBOL=knid_image_icon -P ${PROJECT_SOURCE_DIR}/cmake/embed.cmake
-        DEPENDS knid_icon cmake/embed.cmake
+        DEPENDS ${knid_icon_dep} cmake/embed.cmake
         COMMENT "Embedding the KNID app icon")
     list(APPEND knid_font_cpp "${out}")
     # License texts compiled in (shown in F1 > About and by --licenses).
@@ -235,6 +248,8 @@ if(TARGET SDL3::SDL3)
         src/app/theme_colors.cpp
         src/app/licenses.cpp
         src/app/toast.cpp
+        src/app/picked_file.cpp
+        src/app/touch_pad.cpp
         ${knid_font_cpp}
     )
     target_include_directories(knid_launcher PUBLIC src)
@@ -266,7 +281,14 @@ if(TARGET SDL3::SDL3)
     endif()
     target_link_libraries(knid_launcher PUBLIC knid_updater)
 
-    add_executable(knid src/main.cpp)
+    if(ANDROID)
+        # Android: the game is libmain.so, loaded by the Java SDLActivity (see android/).
+        add_library(knid SHARED src/main.cpp)
+        set_target_properties(knid PROPERTIES OUTPUT_NAME main)
+        target_link_libraries(knid PRIVATE android log)
+    else()
+        add_executable(knid src/main.cpp)
+    endif()
     if(WIN32)
         # GUI program (no console window), KNID.exe with the star icon and version info.
         set(knid_ico "${CMAKE_CURRENT_BINARY_DIR}/knid.ico")

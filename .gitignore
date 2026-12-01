@@ -34,3 +34,12 @@ screenshots/
 
 # FetchContent downloads (CI and local builds)
 .deps/
+
+# Android build (android/)
+.gradle/
+.cxx/
+local.properties
+*.apk
+*.aab
+*.jks
+*.keystore

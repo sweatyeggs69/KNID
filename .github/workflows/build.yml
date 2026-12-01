@@ -200,10 +200,66 @@ jobs:
           path: KNID-*-Linux-x64.AppImage
           if-no-files-found: error
 
+  android:
+    name: Android (APK)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: actions/cache@v5
+        with:
+          path: |
+            .deps/android
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: deps-android-${{ hashFiles('CMakeLists.txt', 'android/**/*.gradle', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+      - name: Android SDK packages
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" \
+            "ndk;27.2.12479018" "cmake;3.31.6" > /dev/null
+      - name: Signing key
+        # The release key lives in repository secrets (see android/README.md). Without it the APK is
+        # signed with a throwaway debug key: it installs, but cannot update an earlier install.
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KNID_ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KNID_ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KNID_ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KNID_ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/knid-release.jks"
+            {
+              echo "KNID_KEYSTORE=$RUNNER_TEMP/knid-release.jks"
+              echo "KNID_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD"
+              echo "KNID_KEY_ALIAS=$KEY_ALIAS"
+              echo "KNID_KEY_PASSWORD=$KEY_PASSWORD"
+            } >> "$GITHUB_ENV"
+            echo "Signing with the release key."
+          else
+            echo "::warning title=Android signing::No release key in the repository secrets; the APK is debug-signed."
+          fi
+      - name: Build
+        working-directory: android
+        run: ./gradlew --no-daemon assembleRelease
+      - name: Package
+        run: |
+          VERSION=$(sed -n 's/^project(knid LANGUAGES C CXX VERSION \([0-9.]*\)).*/\1/p' CMakeLists.txt)
+          cp android/app/build/outputs/apk/release/app-release.apk "KNID-${VERSION}-Android.apk"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "KNID-${VERSION}-Android.apk"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: KNID-Android
+          path: KNID-*-Android.apk
+          if-no-files-found: error
+
   release:
     name: Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [macos, windows, linux]
+    needs: [macos, windows, linux, android]
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -214,7 +270,7 @@ jobs:
           path: dist
           merge-multiple: true
       - name: Check release files
-        # Only the three built apps (plus the RecompLauncher metadata, when the repository has it)
+        # Only the four built apps (plus the RecompLauncher metadata, when the repository has it)
         # are published; CI never has game files.
         run: |
           set -e
@@ -222,10 +278,10 @@ jobs:
           ls -la dist
           shopt -s nullglob
           apps=(dist/KNID-*)
-          [ "${#apps[@]}" -eq 3 ] || { echo "::error::expected exactly 3 app files in dist/"; exit 1; }
+          [ "${#apps[@]}" -eq 4 ] || { echo "::error::expected exactly 4 app files in dist/"; exit 1; }
           for f in dist/*; do
             case "$(basename "$f")" in
-              KNID-*-macOS.dmg|KNID-*-Windows-x64.exe|KNID-*-Linux-x64.AppImage|recomplauncher.json) ;;
+              KNID-*-macOS.dmg|KNID-*-Windows-x64.exe|KNID-*-Linux-x64.AppImage|KNID-*-Android.apk|recomplauncher.json) ;;
               *) echo "::error::unexpected file in dist/: $f"; exit 1 ;;
             esac
           done
@@ -236,6 +292,7 @@ jobs:
             dist/KNID-*-macOS.dmg
             dist/KNID-*-Windows-x64.exe
             dist/KNID-*-Linux-x64.AppImage
+            dist/KNID-*-Android.apk
             dist/SHA256SUMS.txt
             dist/recomplauncher.json
           generate_release_notes: true

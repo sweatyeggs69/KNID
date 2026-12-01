@@ -820,7 +820,11 @@ void draw_options_menu(knid::Config& config) {
                 ImGui::SetCursorPosY(wh - hint_h);
                 ImGui::SetCursorPosX(14.0f + 12.0f);
                 if (st.small_font) ImGui::PushFont(st.small_font);
+#if defined(__ANDROID__)
+                ImGui::TextColored(c.ink_faint, "Back closes this menu");
+#else
                 ImGui::TextColored(c.ink_faint, "F1 or Esc closes this menu");
+#endif
                 if (st.small_font) ImGui::PopFont();
             }
         }

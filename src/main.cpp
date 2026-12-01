@@ -252,6 +252,10 @@ int main(int argc, char** argv) {
 #if !defined(_WIN32) && !defined(__APPLE__)
     SDL_SetHint(SDL_HINT_APP_ID, "KNID");
 #endif
+#if defined(__ANDROID__)
+    // Landscape only (either way up): the game and the touch controls are laid out for it.
+    SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+#endif
 
     SDL_InitFlags flags = gui ? (SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMEPAD) : 0;
     if (!SDL_Init(flags)) {
