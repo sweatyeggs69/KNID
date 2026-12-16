@@ -3,6 +3,11 @@
 The launcher shows the notes for a new version once, the first time it starts after an update.
 Each release adds a `## X.Y.Z` section at the top. A version with no section shows nothing.
 
+## 1.12.0
+
+- **Vivid colors**: Settings > Display > Colors is now a list with Game colors, Original GBA screen and a new Vivid choice, with deeper, richer colors for modern monitors. The old "Original GBA screen colors" switch is the Original GBA screen choice in the same list.
+- **Vivid strength**: With Vivid picked, a slider sets how strong it is, from the game's own colors at 0% to the full effect at 100%.
+
 ## 1.11.1
 
 - **What's new window**: Shows what changed, once after each update. Close it with the X in the corner.
