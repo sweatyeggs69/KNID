@@ -3,6 +3,11 @@
 The launcher shows the notes for a new version once, the first time it starts after an update.
 Each release adds a `## X.Y.Z` section at the top. A version with no section shows nothing.
 
+## 1.12.1
+
+- **Simpler download names**: Release files no longer have the version number in their names, so launchers and tools that update the game can always find the latest download.
+- **Quitting closes fully**: The game no longer stays running in the background after you quit.
+
 ## 1.12.0
 
 - **Vivid colors**: Settings > Display > Colors is now a list with Game colors, Original GBA screen and a new Vivid choice, with deeper, richer colors for modern monitors. The old "Original GBA screen colors" switch is the Original GBA screen choice in the same list.
