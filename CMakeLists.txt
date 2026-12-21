@@ -317,7 +317,7 @@ if(TARGET SDL3::SDL3)
     if(KNID_PACKAGE AND WIN32)
         # Release file: the single self-contained KNID.exe (static runtime, SDL, zlib; licenses
         # embedded, see F1 > About and --licenses), copied under its release name.
-        set(knid_release_exe "${CMAKE_CURRENT_BINARY_DIR}/KNID-${PROJECT_VERSION}-Windows-x64.exe")
+        set(knid_release_exe "${CMAKE_CURRENT_BINARY_DIR}/KNID-Windows-x64.exe")
         add_custom_target(package_exe
             COMMAND "${CMAKE_COMMAND}" -E copy "$<TARGET_FILE:knid>" "${knid_release_exe}"
             DEPENDS knid

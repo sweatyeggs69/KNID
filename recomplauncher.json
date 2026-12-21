@@ -4,7 +4,7 @@
   "name": "KNID",
   "repo": "sweatyeggs69/KNID",
   "start": {
-    "program": ["KNID.exe", "usr/bin/knid", "knid", "AppRun"],
+    "program": ["KNID.exe", "KNID-Windows-x64.exe", "usr/bin/knid", "knid", "AppRun"],
     "args": []
   },
   "config": [
